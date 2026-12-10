@@ -4,6 +4,8 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
+# Optional secrets, e.g. IROH_RELAY_HTTP_BEARER_TOKEN for the access check.
+EnvironmentFile=-/etc/iroh-relay.env
 ExecStart=/usr/local/bin/iroh-relay --config-path /etc/iroh-relay.toml
 Restart=always
 RestartSec=2

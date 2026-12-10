@@ -7,6 +7,9 @@ enable_quic_addr_discovery = true   # helps hole punching (UDP 7842)
 enable_metrics = true
 metrics_bind_addr = "127.0.0.1:9090"
 
+# Optional: only your machines may relay (ids from `agonso status --json`, field "me.id").
+# access.allowlist = ["<64 hex chars>", "<64 hex chars>"]
+
 [tls]
 hostname = ["@RELAY_HOSTNAME@"]
 cert_mode = "LetsEncrypt"

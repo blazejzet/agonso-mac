@@ -34,6 +34,20 @@ then restart the daemon (`agonso stop && agonso status`; the menu bar app
 starts it again). `agonso doctor` shows the home relay in use. The
 `AGONSO_RELAY_URL` environment variable overrides the setting.
 
+## Only your machines
+
+By default anyone who knows the address can use your relay (what it carries
+stays end-to-end encrypted). To admit only your machines, list their ids in
+`/etc/iroh-relay.toml` and restart the relay (`systemctl restart iroh-relay`):
+
+```toml
+access.allowlist = ["<id of machine 1>", "<id of machine 2>"]
+```
+
+A machine's id is `me.id` in `agonso status --json`. iroh-relay can also ask
+an HTTP service of yours per connection (`access.http.url`), see the iroh-relay
+documentation.
+
 ## Operate
 
 - Upgrade iroh: re-run the install command with `IROH_VERSION=<version>`

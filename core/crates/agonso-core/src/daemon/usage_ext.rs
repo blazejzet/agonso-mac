@@ -84,9 +84,21 @@ impl Daemon {
         let mut next_report = Instant::now();
         let mut next_save = Instant::now() + SAVE_EVERY;
         let mut failures: u32 = 0;
+        let mut circle = self.circle_id();
         loop {
             self.sample_usage();
             let now = Instant::now();
+            // Joined (or created) a circle: report right away. Agonso's relay may admit only
+            // machines that have reported (`relay_access: registered` in the Worker).
+            let current = self.circle_id();
+            if current != circle {
+                if current.is_some() {
+                    info!("circle changed: reporting relay usage now");
+                    next_report = now;
+                    failures = 0;
+                }
+                circle = current;
+            }
             if now >= next_report {
                 next_report = now
                     + match self.report_usage().await {
