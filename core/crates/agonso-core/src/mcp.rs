@@ -1,0 +1,815 @@
+//! MCP server (stdio): exposes the circle and the workshop to agents.
+//!
+//! Register it once per agent CLI, e.g. `claude mcp add agonso -- agonso mcp`.
+//! It is a thin client of the local control API, so it sees exactly what the
+//! user sees and nothing more (security principle 3: an agent gets narrower
+//! rights than its machine — it can only run workshop scripts that a human
+//! authored or approved, and cannot change circle membership, approve
+//! scripts, or let other machines start sessions). On the user's behalf it
+//! may share services and project folders, forward ports and mount projects,
+//! so agents can wire things up without the user doing it by hand.
+//!
+//! Every session Agonso starts gets this server automatically
+//! (`session_mcp`); [`INSTRUCTIONS`] tell the agent what it can do.
+
+use std::{path::PathBuf, time::Duration};
+
+use anyhow::{Context, Result, anyhow, bail};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+use crate::{
+    control::{client::ControlClient, types::*},
+    workshop::{DefaultScanner, SecretScanner, validate_path},
+};
+
+const SCRIPT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// What the agent is told about Agonso (MCP `instructions`).
+pub const INSTRUCTIONS: &str = "Agonso links the user's Macs into a circle, peer to peer. You are running on one of them.\n\
+- Machines: `circle_status` lists them (name, slug, online) and which agents they run.\n\
+- Dev servers you start (any port your processes listen on) are already reachable on the machine of the user who started this session, at the same localhost port. You don't need to do anything for that.\n\
+- To make a port available to the other machines, call `service_expose` (name + port; optionally only some machines). Others then reach it at http://<name>.<this machine's slug>.localhost:7780 or through `service_forward`. Use `service_unexpose` when it is no longer needed.\n\
+- To use a service of another machine (database, API, model server), call `services_list`, then open http://<service>.<machine>.localhost:7780 for HTTP, or `service_forward` for a local port.\n\
+- Folders of other machines: `projects_list` shows shared projects and where they are mounted locally (a normal folder you can read and edit). `project_mount` mounts one; `project_share` shares a folder of this machine with others.\n\
+- Agent sessions: `sessions_list` shows every agent session on every machine (also ones started outside Agonso, e.g. in VS Code), `session_peek` reads one. Only the user starts or steers sessions (`agonso console`, `agonso agent start <agent> --on <slug>`).\n\
+- Shell on another machine: `ssh <machine slug>.agonso` (also scp, rsync, git) works without a password for machines that share SSH (keys are exchanged by Agonso); `agonso ssh` lists them.\n\
+- AI models of every machine are available through the OpenAI-compatible gateway (`models_list`).\n\
+- The workshop is a shared folder of reusable scripts and notes synced to every machine: check `workshop_list` before writing a new helper, and save reusable tools there. Never store secrets in it. Every version is kept on every machine: version N of `tools/x.sh` is `.versions/tools/x@vN.sh` in the workshop, so pin a version when you depend on its behavior.\n\
+- Tell the user when you share something, and with whom.";
+const MAX_OUTPUT: usize = 64 * 1024;
+
+/// Run the MCP server on stdin/stdout until stdin closes.
+pub async fn serve_stdio(client: ControlClient) -> Result<()> {
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    let mut stdout = tokio::io::stdout();
+    while let Some(line) = lines.next_line().await? {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(message) = serde_json::from_str::<Value>(&line) else {
+            write(
+                &mut stdout,
+                &error_response(Value::Null, -32700, "parse error"),
+            )
+            .await?;
+            continue;
+        };
+        // Notifications (no id) never get a response.
+        let Some(id) = message.get("id").cloned() else {
+            continue;
+        };
+        let method = message.get("method").and_then(|m| m.as_str()).unwrap_or("");
+        let params = message.get("params").cloned().unwrap_or(Value::Null);
+        let response = match method {
+            "initialize" => {
+                let version = params
+                    .get("protocolVersion")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("2025-06-18");
+                ok_response(
+                    id,
+                    json!({
+                        "protocolVersion": version,
+                        "capabilities": { "tools": {} },
+                        "serverInfo": { "name": "agonso", "version": crate::VERSION },
+                        "instructions": instructions(&client).await
+                    }),
+                )
+            }
+            "ping" => ok_response(id, json!({})),
+            "tools/list" => ok_response(id, json!({ "tools": tool_definitions() })),
+            "tools/call" => {
+                let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
+                let args = params.get("arguments").cloned().unwrap_or(json!({}));
+                let result = match call_tool(&client, name, &args).await {
+                    Ok(text) => json!({ "content": [{ "type": "text", "text": text }] }),
+                    Err(err) => {
+                        json!({ "content": [{ "type": "text", "text": format!("{err:#}") }], "isError": true })
+                    }
+                };
+                ok_response(id, result)
+            }
+            _ => error_response(id, -32601, &format!("method not found: {method}")),
+        };
+        write(&mut stdout, &response).await?;
+    }
+    Ok(())
+}
+
+/// [`INSTRUCTIONS`] plus one line about the circle's plan and relay usage
+/// (skipped if the daemon doesn't answer quickly).
+async fn instructions(client: &ControlClient) -> String {
+    let usage = tokio::time::timeout(
+        Duration::from_millis(1500),
+        client.get::<UsageView>("/v1/usage"),
+    )
+    .await;
+    match usage {
+        Ok(Ok(view)) => match crate::usage::summary_line(&view) {
+            Some(line) => format!(
+                "{INSTRUCTIONS}\n- Relay (Agonso's server, only used when machines can't connect directly): {line}."
+            ),
+            None => INSTRUCTIONS.to_string(),
+        },
+        _ => INSTRUCTIONS.to_string(),
+    }
+}
+
+async fn write(stdout: &mut tokio::io::Stdout, value: &Value) -> Result<()> {
+    let mut line = serde_json::to_vec(value)?;
+    line.push(b'\n');
+    stdout.write_all(&line).await?;
+    stdout.flush().await?;
+    Ok(())
+}
+
+fn ok_response(id: Value, result: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "result": result })
+}
+
+fn error_response(id: Value, code: i64, message: &str) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+}
+
+fn tool_definitions() -> Value {
+    json!([
+        {
+            "name": "circle_status",
+            "description": "List the user's machines in the Agonso circle, which are online, and which accept agent sessions.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "workshop_list",
+            "description": "List files in the shared workshop (scripts, tools, skills synced to every machine), with author machine, whether each is trusted to run, and the versions kept (every earlier version stays usable).",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "workshop_read",
+            "description": "Read a workshop file.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Path inside the workshop, e.g. tools/deploy.sh" },
+                    "version": { "type": "integer", "description": "An earlier version (default: the current one)" }
+                },
+                "required": ["path"]
+            }
+        },
+        {
+            "name": "workshop_write",
+            "description": "Create or replace a workshop file; it syncs to every machine in the circle as a new version (earlier versions stay available). Files containing secrets are refused. Scripts written here run on other machines once the user approves them (or right away where auto-approve is on).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "content": { "type": "string" },
+                    "executable": { "type": "boolean", "description": "Mark as an executable script" }
+                },
+                "required": ["path", "content"]
+            }
+        },
+        {
+            "name": "workshop_run",
+            "description": "Run a trusted executable workshop script on this machine (authored here or approved by the user) and return its output. Times out after 120 s.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "version": { "type": "integer", "description": "Run an earlier version (default: the current one)" },
+                    "args": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["path"]
+            }
+        },
+        {
+            "name": "services_list",
+            "description": "List network services shared in the circle (by name, e.g. web.studio) and how to reach them from this machine.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "sessions_list",
+            "description": "List every agent session on the user's machines: the ones Agonso started and the ones started elsewhere (VS Code, Xcode, a terminal, the Codex app), with machine/id, agent, folder and state (waiting, working, idle).",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "session_peek",
+            "description": "Read what an agent session is doing (read-only): recent terminal output, or recent messages for a session started outside Agonso.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "session": { "type": "string", "description": "machine/id as shown by sessions_list" } },
+                "required": ["session"]
+            }
+        },
+        {
+            "name": "service_expose",
+            "description": "Share a TCP port of this machine with the circle as a named service (e.g. a dev server, API or database). Others reach HTTP services at http://<name>.<this machine>.localhost:7780.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "port": { "type": "integer", "description": "Local port (127.0.0.1)" },
+                    "name": { "type": "string", "description": "Service name: lowercase letters, digits, '-' (default: app-<port>)" },
+                    "protocol": { "type": "string", "enum": ["http", "tcp"], "description": "Default http" },
+                    "description": { "type": "string" },
+                    "to": { "type": "array", "items": { "type": "string" }, "description": "Only these machines (names or slugs); default: the whole circle" }
+                },
+                "required": ["port"]
+            }
+        },
+        {
+            "name": "service_unexpose",
+            "description": "Stop sharing a service of this machine.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "name": { "type": "string" } },
+                "required": ["name"]
+            }
+        },
+        {
+            "name": "service_forward",
+            "description": "Make another machine's service available on a local port of this machine (127.0.0.1:<port>).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "service": { "type": "string", "description": "<service>.<machine>, as shown by services_list" },
+                    "local_port": { "type": "integer", "description": "Default: pick a free port" }
+                },
+                "required": ["service"]
+            }
+        },
+        {
+            "name": "project_mount",
+            "description": "Mount a project folder another machine shares, as a local folder you can read and edit.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "project": { "type": "string", "description": "<project>.<machine>, as shown by projects_list" } },
+                "required": ["project"]
+            }
+        },
+        {
+            "name": "project_share",
+            "description": "Share a folder of this machine so other machines can mount it.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Absolute folder path" },
+                    "to": { "type": "array", "items": { "type": "string" }, "description": "Only these machines; default: the whole circle" },
+                    "read_only": { "type": "boolean" }
+                },
+                "required": ["path"]
+            }
+        },
+        {
+            "name": "projects_list",
+            "description": "List project folders in the circle: what this machine shares, what other machines share, which are mounted here (with the local path you can read and edit), and work that moved between machines.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "models_list",
+            "description": "List AI models available through the circle's OpenAI-compatible gateway on this machine, and the gateway URL.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }
+    ])
+}
+
+async fn call_tool(client: &ControlClient, name: &str, args: &Value) -> Result<String> {
+    match name {
+        "circle_status" => {
+            let status: StatusView = client.get("/v1/status").await?;
+            let agents: AgentsView = client.get("/v1/agents").await?;
+            let mut out = format!("This machine: {} ({})\n", status.me.name, status.me.slug);
+            match status.circle {
+                None => out.push_str("Not in a circle.\n"),
+                Some(circle) => {
+                    out.push_str(&format!("Circle: {}\n", circle.name));
+                    for m in circle.members {
+                        let accepts = agents
+                            .machines
+                            .iter()
+                            .find(|a| a.machine.id == m.id)
+                            .map(|a| {
+                                let installed: Vec<&str> = a
+                                    .adapters
+                                    .iter()
+                                    .filter(|x| !x.runtimes.is_empty())
+                                    .map(|x| x.id.as_str())
+                                    .collect();
+                                format!(
+                                    "agents: [{}]{}",
+                                    installed.join(", "),
+                                    if a.accepts_remote_agents || m.is_self {
+                                        ""
+                                    } else {
+                                        " (no remote sessions)"
+                                    }
+                                )
+                            })
+                            .unwrap_or_default();
+                        out.push_str(&format!(
+                            "- {} ({}) {} {}\n",
+                            m.name,
+                            m.slug,
+                            if m.is_self {
+                                "this machine"
+                            } else if m.online {
+                                "online"
+                            } else {
+                                "offline"
+                            },
+                            accepts
+                        ));
+                    }
+                }
+            }
+            Ok(out)
+        }
+        "service_expose" => {
+            let port = args
+                .get("port")
+                .and_then(|v| v.as_u64())
+                .and_then(|p| u16::try_from(p).ok())
+                .ok_or_else(|| anyhow!("missing or invalid 'port'"))?;
+            let name = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("app-{port}"));
+            let request = ExposeRequest {
+                name,
+                port,
+                host: None,
+                protocol: Some(
+                    args.get("protocol")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("http")
+                        .to_string(),
+                ),
+                description: args
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                allow: string_list(args, "to"),
+            };
+            let service: crate::services::ServiceInfo =
+                client.post("/v1/services", &request).await?;
+            let status: StatusView = client.get("/v1/status").await?;
+            let who = match &service.visibility {
+                crate::services::Visibility::Circle => "the whole circle".to_string(),
+                crate::services::Visibility::Machines { ids } => {
+                    format!("{} machine(s)", ids.len())
+                }
+            };
+            Ok(format!(
+                "Sharing port {} as '{}' with {who}. Others reach it at http://{}.{}.localhost:{} (or `agonso forward {}.{}`).",
+                service.port,
+                service.name,
+                service.name,
+                status.me.slug,
+                status.proxy_port,
+                service.name,
+                status.me.slug
+            ))
+        }
+        "service_unexpose" => {
+            let name = string_arg(args, "name")?;
+            let _: Value = client
+                .delete(&format!(
+                    "/v1/services/{}",
+                    crate::control::client::urlencode(&name)
+                ))
+                .await?;
+            Ok(format!("Stopped sharing '{name}'."))
+        }
+        "service_forward" => {
+            let target = string_arg(args, "service")?;
+            let Some((service, machine)) = target.rsplit_once('.') else {
+                bail!("use <service>.<machine>, e.g. web.studio");
+            };
+            let request = ForwardRequest {
+                machine: machine.into(),
+                service: service.into(),
+                local_port: args
+                    .get("local_port")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|p| u16::try_from(p).ok()),
+            };
+            let view: ForwardView = client.post("/v1/forwards", &request).await?;
+            Ok(format!(
+                "{}.{} is now available at 127.0.0.1:{}.",
+                view.service, view.machine.slug, view.local_port
+            ))
+        }
+        "project_mount" => {
+            let target = string_arg(args, "project")?;
+            let Some((project, machine)) = target.rsplit_once('.') else {
+                bail!("use <project>.<machine>, e.g. shop.studio");
+            };
+            let mount: MountView = client
+                .post(
+                    "/v1/projects/mount",
+                    &MountRequest {
+                        machine: machine.into(),
+                        project: project.into(),
+                    },
+                )
+                .await?;
+            Ok(format!(
+                "{} from {} is mounted at {}{}.",
+                mount.project,
+                mount.machine.name,
+                mount.path,
+                if mount.read_only { " (read-only)" } else { "" }
+            ))
+        }
+        "project_share" => {
+            let request = ShareProjectRequest {
+                path: string_arg(args, "path")?,
+                name: None,
+                allow: string_list(args, "to"),
+                read_only: args
+                    .get("read_only")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                description: None,
+            };
+            let project: crate::projects::ProjectInfo =
+                client.post("/v1/projects/share", &request).await?;
+            Ok(format!(
+                "Sharing {} as '{}'; other machines can mount it as {}.<this machine>.",
+                project.path, project.name, project.name
+            ))
+        }
+        "projects_list" => {
+            let view: ProjectsView = client.get("/v1/projects").await?;
+            let mut out = String::new();
+            for p in &view.local {
+                let shared = !matches!(&p.visibility, crate::services::Visibility::Machines { ids } if ids.is_empty());
+                if shared {
+                    out.push_str(&format!(
+                        "- shared from this machine: {} at {}{}\n",
+                        p.name,
+                        p.path,
+                        if p.read_only {
+                            " (read-only for others)"
+                        } else {
+                            ""
+                        }
+                    ));
+                }
+                if let Some(to) = &p.moved_to {
+                    out.push_str(&format!(
+                        "- {} ({}) moved to another machine: {}; edit it there or through its mount\n",
+                        p.name, p.path, to.path
+                    ));
+                }
+            }
+            for remote in &view.remote {
+                for p in &remote.projects {
+                    let mount = view
+                        .mounts
+                        .iter()
+                        .find(|m| m.machine.id == remote.machine.id && m.project == p.name);
+                    out.push_str(&format!(
+                        "- {} on {} ({}): {}\n",
+                        p.name,
+                        remote.machine.name,
+                        p.path,
+                        match mount {
+                            Some(m) => format!("mounted here at {}", m.path),
+                            None => "not mounted here (the user can mount it)".into(),
+                        }
+                    ));
+                }
+            }
+            if out.is_empty() {
+                out.push_str("No shared or mounted projects.\n");
+            }
+            Ok(out)
+        }
+        "workshop_list" => {
+            let view: WorkshopView = client.get("/v1/workshop").await?;
+            let mut out = format!("Workshop directory: {}\n", view.dir);
+            for e in view.entries {
+                let earlier: Vec<String> = e
+                    .entry
+                    .versions
+                    .iter()
+                    .filter(|v| !v.current)
+                    .map(|v| format!("v{}", v.version))
+                    .collect();
+                out.push_str(&format!(
+                    "- {} (v{}, by {}){}{}\n",
+                    e.entry.path,
+                    e.entry.version,
+                    e.author_name,
+                    if e.entry.needs_approval {
+                        " [executable, awaiting user approval]"
+                    } else if e.entry.exec {
+                        " [executable, trusted]"
+                    } else {
+                        ""
+                    },
+                    if earlier.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" — earlier versions: {}", earlier.join(", "))
+                    }
+                ));
+            }
+            Ok(out)
+        }
+        "workshop_read" => {
+            let path = string_arg(args, "path")?;
+            let file = match args.get("version").and_then(Value::as_u64) {
+                Some(version) => workshop_version_file(client, &path, version).await?,
+                None => workshop_file(client, &path).await?,
+            };
+            let bytes = tokio::fs::read(&file)
+                .await
+                .with_context(|| format!("reading {path}"))?;
+            Ok(String::from_utf8_lossy(&bytes).to_string())
+        }
+        "workshop_write" => {
+            let path = string_arg(args, "path")?;
+            let content = string_arg(args, "content")?;
+            if let Some(reason) = DefaultScanner::default().scan(&path, content.as_bytes()) {
+                bail!(
+                    "refused: {reason}. Keep secrets out of the workshop (read them from the environment instead)."
+                );
+            }
+            let file = workshop_file(client, &path).await?;
+            if let Some(parent) = file.parent() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+            tokio::fs::write(&file, content.as_bytes()).await?;
+            #[cfg(unix)]
+            if args
+                .get("executable")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                use std::os::unix::fs::PermissionsExt;
+                tokio::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).await?;
+            }
+            let _: WorkshopView = client.post("/v1/workshop/sync", &json!({})).await?;
+            Ok(format!("saved {path}; it is syncing to the circle"))
+        }
+        "workshop_run" => {
+            let path = string_arg(args, "path")?;
+            let view: WorkshopView = client.get("/v1/workshop").await?;
+            let entry = view
+                .entries
+                .iter()
+                .find(|e| e.entry.path == path)
+                .ok_or_else(|| anyhow!("no workshop file {path}"))?;
+            let file = match args.get("version").and_then(Value::as_u64) {
+                // A kept version is executable on disk only once trusted here.
+                Some(version) => {
+                    let file = workshop_version_file(client, &path, version).await?;
+                    let mode = std::fs::metadata(&file)?.permissions();
+                    if !is_executable(&mode) {
+                        bail!(
+                            "{path} v{version} is not executable here (not approved, or not a script)"
+                        );
+                    }
+                    file
+                }
+                None => {
+                    if !entry.entry.trusted {
+                        bail!(
+                            "{path} came from {} and has not been approved by the user yet",
+                            entry.author_name
+                        );
+                    }
+                    if !entry.entry.exec {
+                        bail!("{path} is not executable");
+                    }
+                    workshop_file(client, &path).await?
+                }
+            };
+            let script_args: Vec<String> = args
+                .get("args")
+                .and_then(|a| a.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut command = tokio::process::Command::new(&file);
+            command
+                .args(&script_args)
+                .current_dir(&view.dir)
+                .kill_on_drop(true);
+            let output = tokio::time::timeout(SCRIPT_TIMEOUT, command.output())
+                .await
+                .map_err(|_| anyhow!("{path} timed out after {}s", SCRIPT_TIMEOUT.as_secs()))??;
+            let mut text = format!(
+                "exit status: {}\n",
+                output
+                    .status
+                    .code()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "signal".into())
+            );
+            text.push_str("--- stdout\n");
+            text.push_str(&truncate(&output.stdout));
+            text.push_str("\n--- stderr\n");
+            text.push_str(&truncate(&output.stderr));
+            Ok(text)
+        }
+        "services_list" => {
+            let view: ServicesView = client.get("/v1/services").await?;
+            let mut out = String::new();
+            for remote in &view.remote {
+                for s in &remote.services {
+                    let how = if view.proxy_port != 0
+                        && (s.protocol == "http" || s.protocol == "openai")
+                    {
+                        format!(
+                            "http://{}.{}.localhost:{}",
+                            s.name, remote.machine.slug, view.proxy_port
+                        )
+                    } else {
+                        format!(
+                            "run `agonso forward {}.{}` for a local port",
+                            s.name, remote.machine.slug
+                        )
+                    };
+                    out.push_str(&format!(
+                        "- {}.{} ({}) → {how}\n",
+                        s.name, remote.machine.slug, s.protocol
+                    ));
+                }
+            }
+            for f in &view.forwards {
+                out.push_str(&format!(
+                    "- forwarded: {}.{} on 127.0.0.1:{}{}\n",
+                    f.service,
+                    f.machine.slug,
+                    f.local_port,
+                    if f.auto {
+                        " (automatic: a dev server of a session this machine started)"
+                    } else {
+                        ""
+                    }
+                ));
+            }
+            if out.is_empty() {
+                out.push_str("No services are shared with this machine.\n");
+            }
+            Ok(out)
+        }
+        "sessions_list" => {
+            let view: ConsoleView = client.get("/v1/console").await?;
+            let mut out = String::new();
+            for s in &view.sessions {
+                let origin = if s.origin == "outside" {
+                    format!("{}, not started by Agonso", s.source)
+                } else {
+                    s.source.clone()
+                };
+                out.push_str(&format!(
+                    "- {} {} in {} [{}; {origin}] {}\n",
+                    s.target, s.agent_name, s.cwd, s.state, s.title
+                ));
+                if let Some(q) = &s.question {
+                    out.push_str(&format!("  waiting for: {q}\n"));
+                }
+            }
+            if out.is_empty() {
+                out.push_str("No agent sessions.\n");
+            }
+            let hidden: Vec<&str> = view
+                .machines
+                .iter()
+                .filter(|m| !m.machine.is_self && m.machine.online && !m.shows_outside)
+                .map(|m| m.machine.slug.as_str())
+                .collect();
+            if !hidden.is_empty() {
+                out.push_str(&format!(
+                    "Sessions started outside Agonso on {} are not shown to this machine \
+                     (the user can run `agonso console open` on the controller).\n",
+                    hidden.join(", ")
+                ));
+            }
+            Ok(out)
+        }
+        "session_peek" => {
+            let session = string_arg(args, "session")?;
+            let (machine, id) = session
+                .split_once('/')
+                .ok_or_else(|| anyhow!("use machine/id"))?;
+            let view: ConsoleView = client.get("/v1/console").await?;
+            let outside = view.sessions.iter().find(|s| {
+                s.origin == "outside"
+                    && (s.machine.slug == machine || s.machine.id.to_string() == machine)
+                    && s.id.starts_with(id)
+            });
+            if let Some(s) = outside {
+                let transcript: crate::agents::external::ExternalTranscript = client
+                    .get(&format!(
+                        "/v1/external/{}/{}?agent={}&limit=30",
+                        s.machine.id,
+                        crate::control::client::urlencode(&s.id),
+                        s.agent
+                    ))
+                    .await?;
+                let mut out = format!("{} — {} in {}\n", s.title, s.agent_name, s.source);
+                for m in transcript.messages {
+                    out.push_str(&format!("\n[{}] {}\n", m.role, m.text));
+                }
+                return Ok(out);
+            }
+            let peek: SessionPeek = client
+                .get(&format!(
+                    "/v1/agents/{}/{}/peek?bytes=16384",
+                    crate::control::client::urlencode(machine),
+                    crate::control::client::urlencode(id)
+                ))
+                .await?;
+            Ok(peek.text)
+        }
+        "models_list" => {
+            let view: ModelsView = client.get("/v1/models").await?;
+            let mut out = format!(
+                "OpenAI-compatible gateway: {}\n",
+                view.gateway_url.unwrap_or_else(|| "(disabled)".into())
+            );
+            for m in view.models {
+                out.push_str(&format!(
+                    "- {} (also as {}) on {}\n",
+                    m.id, m.alias, m.machine
+                ));
+            }
+            Ok(out)
+        }
+        other => bail!("unknown tool {other}"),
+    }
+}
+
+async fn workshop_file(client: &ControlClient, path: &str) -> Result<PathBuf> {
+    validate_path(path)?;
+    let view: WorkshopView = client.get("/v1/workshop").await?;
+    Ok(PathBuf::from(view.dir).join(path))
+}
+
+/// The kept copy of `version` of a workshop file.
+async fn workshop_version_file(
+    client: &ControlClient,
+    path: &str,
+    version: u64,
+) -> Result<PathBuf> {
+    validate_path(path)?;
+    let view: WorkshopView = client.get("/v1/workshop").await?;
+    view.entries
+        .iter()
+        .find(|e| e.entry.path == path)
+        .and_then(|e| e.entry.versions.iter().find(|v| v.version == version))
+        .map(|v| PathBuf::from(&v.file))
+        .ok_or_else(|| anyhow!("no version {version} of {path} on this machine"))
+}
+
+fn is_executable(permissions: &std::fs::Permissions) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        permissions.mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = permissions;
+        false
+    }
+}
+
+fn string_list(args: &Value, key: &str) -> Vec<String> {
+    args.get(key)
+        .and_then(|v| v.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|i| i.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn string_arg(args: &Value, key: &str) -> Result<String> {
+    args.get(key)
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| anyhow!("missing argument '{key}'"))
+}
+
+fn truncate(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    if text.len() > MAX_OUTPUT {
+        format!(
+            "{}… [truncated]",
+            &text[..text.floor_char_boundary(MAX_OUTPUT)]
+        )
+    } else {
+        text.to_string()
+    }
+}

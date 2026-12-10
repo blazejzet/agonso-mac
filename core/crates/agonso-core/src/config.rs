@@ -1,0 +1,481 @@
+//! On-disk layout and user configuration.
+//!
+//! Everything Agonso stores lives under one home directory:
+//! `$AGONSO_HOME`, or `~/Library/Application Support/Agonso` on macOS.
+//! Running several daemons on one machine (for testing) is just a matter of
+//! giving each its own `AGONSO_HOME`.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    edition,
+    util::{read_json, write_json},
+};
+
+/// `relay_url` value selecting the public n0 relays (official edition only,
+/// see [`crate::edition::PUBLIC_N0_RELAYS`]).
+pub const PUBLIC_RELAYS: &str = "n0";
+
+/// Which relays the endpoint uses (see [`Config::relays`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Relays<'a> {
+    /// No relays: direct connections only.
+    Off,
+    /// The public n0 relays.
+    PublicN0,
+    /// One `iroh-relay`: the edition's default or the user's own.
+    Custom(&'a str),
+}
+
+/// File-system layout of an Agonso home directory.
+#[derive(Debug, Clone)]
+pub struct Paths {
+    pub home: PathBuf,
+}
+
+impl Paths {
+    /// Resolve the home directory from `AGONSO_HOME` or the platform default.
+    pub fn resolve() -> Result<Self> {
+        if let Some(home) = std::env::var_os("AGONSO_HOME") {
+            return Ok(Self {
+                home: PathBuf::from(home),
+            });
+        }
+        let user_home = std::env::var_os("HOME").context("HOME is not set")?;
+        let home = if cfg!(target_os = "macos") {
+            PathBuf::from(user_home).join("Library/Application Support/Agonso")
+        } else {
+            PathBuf::from(user_home).join(".local/share/agonso")
+        };
+        Ok(Self { home })
+    }
+
+    pub fn at(home: impl Into<PathBuf>) -> Self {
+        Self { home: home.into() }
+    }
+
+    pub fn ensure(&self) -> Result<()> {
+        std::fs::create_dir_all(&self.home)
+            .with_context(|| format!("creating {}", self.home.display()))
+    }
+
+    pub fn config(&self) -> PathBuf {
+        self.home.join("config.json")
+    }
+    pub fn secret_key(&self) -> PathBuf {
+        self.home.join("machine.key")
+    }
+    pub fn circle(&self) -> PathBuf {
+        self.home.join("circle.json")
+    }
+    pub fn peers(&self) -> PathBuf {
+        self.home.join("peers.json")
+    }
+    pub fn services(&self) -> PathBuf {
+        self.home.join("services.json")
+    }
+    /// Agonso's API keys for local model servers (0600).
+    pub fn model_access(&self) -> PathBuf {
+        self.home.join("model-access.json")
+    }
+    pub fn forwards(&self) -> PathBuf {
+        self.home.join("forwards.json")
+    }
+    pub fn workshop_state(&self) -> PathBuf {
+        self.home.join("workshop-state.json")
+    }
+    pub fn workshop_approvals(&self) -> PathBuf {
+        self.home.join("workshop-approvals.json")
+    }
+    pub fn workshop_history(&self) -> PathBuf {
+        self.home.join("workshop-history")
+    }
+    pub fn control(&self) -> PathBuf {
+        self.home.join("control.json")
+    }
+    pub fn daemon_log(&self) -> PathBuf {
+        self.home.join("daemon.log")
+    }
+    pub fn projects(&self) -> PathBuf {
+        self.home.join("projects.json")
+    }
+    pub fn mounts(&self) -> PathBuf {
+        self.home.join("mounts.json")
+    }
+    /// Temporary archives of projects being handed off.
+    pub fn handoff_dir(&self) -> PathBuf {
+        self.home.join("handoff")
+    }
+    /// Present while the daemon restarts into a new version.
+    pub fn restart_marker(&self) -> PathBuf {
+        self.home.join("restart.marker")
+    }
+    /// Conversation ids of Agonso's own sessions (never listed as external).
+    pub fn external_own(&self) -> PathBuf {
+        self.home.join("external-own.json")
+    }
+}
+
+/// User-editable configuration (`config.json`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    /// Human-readable machine name shown to the rest of the circle.
+    pub machine_name: String,
+    /// Base URL of the pairing rendezvous.
+    pub rendezvous_url: String,
+    /// Port of the local control API (127.0.0.1). 0 picks a free port.
+    pub control_port: u16,
+    /// Port of the by-name HTTP proxy (`http://<service>.<machine>.localhost:<port>`).
+    /// 0 disables the proxy.
+    pub proxy_port: u16,
+    /// The shared workshop directory.
+    pub workshop_dir: PathBuf,
+    /// Where other machines' projects are mounted (`<machine>/<project>`).
+    pub mounts_dir: PathBuf,
+    /// Make dev servers that agent sessions start on other machines
+    /// reachable here on the same port (only sessions this machine started).
+    pub auto_forward_session_ports: bool,
+    /// Expose running Docker containers' published ports to the whole
+    /// circle automatically (off: suggest them only).
+    pub auto_expose_docker: bool,
+    /// Mount projects other machines share with this one automatically.
+    pub auto_mount_projects: bool,
+    /// Share this Mac's screen with the circle whenever macOS Screen
+    /// Sharing is on (turning sharing off in Agonso clears this).
+    pub auto_share_screen: bool,
+    /// Share this Mac's SSH server with the circle whenever macOS Remote
+    /// Login is on, and let the circle's machines log in with their Agonso
+    /// keys (see [`crate::ssh`]).
+    pub auto_share_ssh: bool,
+    /// Share model servers running on this Mac (Ollama, LM Studio, ...) with
+    /// the circle automatically, except the ones in `models_not_shared`.
+    pub auto_share_models: bool,
+    /// Keep this Mac from sleeping when idle while it is on AC power and in a
+    /// circle with other machines, so it stays reachable (see
+    /// [`crate::power`]). The display still sleeps.
+    pub keep_awake: bool,
+    /// Find agent sessions Agonso did not start (Claude Code and Codex in
+    /// VS Code, Xcode, a terminal...; see [`crate::agents::external`]).
+    pub external_sessions: bool,
+    /// Let the circle's controller see those sessions, read their
+    /// conversations and continue them in Agonso.
+    pub share_external_with_controller: bool,
+    /// The same for every machine of the circle.
+    pub share_external_with_circle: bool,
+    /// Model servers (ids) the user stopped sharing; not shared again
+    /// automatically until shared by hand.
+    pub models_not_shared: Vec<String>,
+    /// Add `<machine>.agonso` entries to `~/.ssh` for machines sharing SSH.
+    pub ssh_client_config: bool,
+    /// Port of the local SSH server.
+    pub ssh_port: u16,
+    /// A session started from another machine shares its folder with that
+    /// machine (which then mounts it).
+    pub auto_share_session_folders: bool,
+    /// Give agent sessions the Agonso MCP server (services, projects,
+    /// workshop, models) and its instructions.
+    pub session_mcp: bool,
+    /// Register the Agonso MCP server and instructions with the agents
+    /// installed on this Mac (Claude Code, Codex, Cursor, VS Code, ...).
+    pub integrate_agents: bool,
+    /// Give every Claude Code session on this Mac (also ones Agonso did not
+    /// start) live circle context at start: a `SessionStart` hook running
+    /// `agonso context --hook`. Part of the Claude Code integration.
+    pub session_start_context: bool,
+    /// Agents (integration ids) the user disconnected.
+    pub integrations_disabled: Vec<String>,
+    /// The Agonso extension for VS Code (integration `vscode-extension`):
+    /// `null` = not decided yet (the app asks), `true` = install it and keep
+    /// it updated (hourly sync, after updates), `false` = never install it
+    /// automatically (installing it by hand still works).
+    pub vscode_extension_auto: Option<bool>,
+    /// Allow other circle machines to start agent sessions on this machine.
+    /// Off by default: nothing is shared until the user opts in.
+    pub allow_remote_agents: bool,
+    /// How often online peers are polled for status (seconds).
+    pub gossip_interval_secs: u64,
+    /// How often the workshop directory is scanned for changes (seconds).
+    pub workshop_scan_secs: u64,
+    /// Overrides for agent program paths, keyed by adapter id
+    /// (e.g. `{"claude-code": "/opt/homebrew/bin/claude"}`).
+    pub agent_programs: std::collections::BTreeMap<String, String>,
+    /// Default container image for the `container` agent runtime.
+    pub container_image: String,
+    /// Environment variables passed from your login shell into agent
+    /// containers (only names; values never touch Agonso's config).
+    pub container_env: Vec<String>,
+    /// Credentials given to agents in containers: variable name → agent ids
+    /// it is for (empty: all). Only names; the values are in the Keychain
+    /// (see [`crate::credentials`]).
+    pub container_credentials: std::collections::BTreeMap<String, Vec<String>>,
+    /// Machines (names or ids) allowed to approve workshop files on this
+    /// machine remotely, e.g. your iPhone. The circle's controller always may.
+    pub remote_approvers: Vec<String>,
+    /// Run the workshop (scan and sync). Off on phones.
+    pub workshop_enabled: bool,
+    /// Trust workshop files from circle members right away (executables run
+    /// without asking). Approvals stay when it is turned off.
+    pub workshop_auto_approve: bool,
+    /// Also store the workshop in this git repository (commit, merge, push;
+    /// see [`crate::workshop::git`]). Best set on one machine.
+    pub workshop_git_remote: Option<String>,
+    /// Branch of `workshop_git_remote`.
+    pub workshop_git_branch: String,
+    /// Seconds between rounds with `workshop_git_remote`.
+    pub workshop_git_secs: u64,
+    /// Offer agent sessions on this machine. Off on phones.
+    pub agents_enabled: bool,
+    /// Disable iroh relays (direct connections only). Useful for LAN tests.
+    pub disable_relay: bool,
+    /// The iroh relay used when two machines can't connect directly.
+    /// Unset: the edition's relay ([`crate::edition::DEFAULT_RELAY_URL`];
+    /// none in the public edition); [`PUBLIC_RELAYS`] (`"n0"`): the public n0
+    /// relays; any other URL: your own `iroh-relay`.
+    pub relay_url: Option<String>,
+    /// Port of the OpenAI-compatible model gateway. 0 disables it.
+    pub models_port: u16,
+    /// Extra OpenAI-compatible model servers to detect (e.g. DeepFellow).
+    pub model_servers: Vec<crate::models::KnownServer>,
+    /// Check for updates at all. Off on phones (the App Store updates them).
+    pub updates_enabled: bool,
+    /// Download and install new versions without asking.
+    pub auto_update: bool,
+    /// Release channel: `stable` (default) or `beta`.
+    pub update_channel: String,
+    /// Override the update feed URL (default
+    /// `<edition feed base>/<channel>.json`, see [`crate::edition::DEFAULT_FEED_BASE`]).
+    pub update_url: Option<String>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            machine_name: default_machine_name(),
+            rendezvous_url: edition::DEFAULT_RENDEZVOUS.unwrap_or_default().to_string(),
+            control_port: 7770,
+            proxy_port: 7780,
+            workshop_dir: default_workshop_dir(),
+            mounts_dir: default_agonso_dir().join("Mounts"),
+            auto_forward_session_ports: true,
+            auto_expose_docker: false,
+            auto_mount_projects: true,
+            auto_share_screen: true,
+            auto_share_ssh: true,
+            auto_share_models: true,
+            keep_awake: true,
+            external_sessions: true,
+            share_external_with_controller: true,
+            share_external_with_circle: false,
+            models_not_shared: Vec::new(),
+            ssh_client_config: true,
+            ssh_port: 22,
+            auto_share_session_folders: true,
+            session_mcp: true,
+            integrate_agents: true,
+            session_start_context: true,
+            integrations_disabled: Vec::new(),
+            vscode_extension_auto: None,
+            allow_remote_agents: false,
+            gossip_interval_secs: 5,
+            workshop_scan_secs: 3,
+            agent_programs: Default::default(),
+            container_image: "node:22-alpine".to_string(),
+            container_credentials: Default::default(),
+            container_env: [
+                "ANTHROPIC_API_KEY",
+                "OPENAI_API_KEY",
+                "GEMINI_API_KEY",
+                "OPENROUTER_API_KEY",
+            ]
+            .map(String::from)
+            .to_vec(),
+            disable_relay: false,
+            relay_url: None,
+            remote_approvers: Vec::new(),
+            workshop_enabled: true,
+            workshop_auto_approve: false,
+            workshop_git_remote: None,
+            workshop_git_branch: "main".to_string(),
+            workshop_git_secs: 120,
+            agents_enabled: true,
+            models_port: 7781,
+            model_servers: Vec::new(),
+            updates_enabled: edition::DEFAULT_FEED_BASE.is_some(),
+            auto_update: true,
+            update_channel: "stable".to_string(),
+            update_url: None,
+        }
+    }
+}
+
+impl Config {
+    /// Load `config.json`, creating it with defaults on first run.
+    /// Environment overrides (`AGONSO_RENDEZVOUS`, `AGONSO_NAME`,
+    /// `AGONSO_CONTROL_PORT`, `AGONSO_PROXY_PORT`, `AGONSO_WORKSHOP`,
+    /// `AGONSO_MODELS_PORT`, `AGONSO_UPDATE_URL`) are
+    /// applied on top but never written back.
+    pub fn load_or_init(paths: &Paths) -> Result<Self> {
+        let mut config = match read_json::<Config>(&paths.config())? {
+            Some(config) => config,
+            None => {
+                let mut config = Config::default();
+                // Separate homes (tests) get separate workshops by default.
+                if std::env::var_os("AGONSO_HOME").is_some() {
+                    config.workshop_dir = paths.home.join("Workshop");
+                    config.mounts_dir = paths.home.join("Mounts");
+                }
+                write_json(&paths.config(), &config)?;
+                config
+            }
+        };
+        if let Ok(v) = std::env::var("AGONSO_RENDEZVOUS") {
+            config.rendezvous_url = v;
+        }
+        if let Ok(v) = std::env::var("AGONSO_NAME") {
+            config.machine_name = v;
+        }
+        if let Ok(v) = std::env::var("AGONSO_CONTROL_PORT") {
+            config.control_port = v.parse()?;
+        }
+        if let Ok(v) = std::env::var("AGONSO_PROXY_PORT") {
+            config.proxy_port = v.parse()?;
+        }
+        if let Ok(v) = std::env::var("AGONSO_WORKSHOP") {
+            config.workshop_dir = v.into();
+        }
+        if let Ok(v) = std::env::var("AGONSO_MODELS_PORT") {
+            config.models_port = v.parse()?;
+        }
+        if let Ok(v) = std::env::var("AGONSO_UPDATE_URL") {
+            config.update_url = Some(v);
+        }
+        if let Ok(v) = std::env::var("AGONSO_RELAY_URL") {
+            config.relay_url = Some(v);
+        }
+        Ok(config)
+    }
+
+    /// The relays this machine registers with (see [`Config::relay_url`]).
+    /// A relay the edition refuses means no relay ([`Config::relay_problem`]
+    /// says why).
+    pub fn relays(&self) -> Relays<'_> {
+        if self.disable_relay {
+            return Relays::Off;
+        }
+        match self.relay_url.as_deref().map(str::trim) {
+            None | Some("") => edition::DEFAULT_RELAY_URL.map_or(Relays::Off, Relays::Custom),
+            Some(v) if v.eq_ignore_ascii_case(PUBLIC_RELAYS) => {
+                if edition::PUBLIC_N0_RELAYS {
+                    Relays::PublicN0
+                } else {
+                    Relays::Off
+                }
+            }
+            Some(v) if edition::check_endpoint(v).is_ok() => Relays::Custom(v),
+            Some(_) => Relays::Off,
+        }
+    }
+
+    /// Why a configured relay is not used, if it isn't.
+    pub fn relay_problem(&self) -> Option<String> {
+        if self.disable_relay {
+            return None;
+        }
+        match self.relay_url.as_deref().map(str::trim) {
+            None | Some("") if edition::DEFAULT_RELAY_URL.is_none() => {
+                Some("no relay configured (set relay_url to your own iroh-relay)".into())
+            }
+            None | Some("") => None,
+            Some(v) if v.eq_ignore_ascii_case(PUBLIC_RELAYS) => (!edition::PUBLIC_N0_RELAYS)
+                .then(|| "the public n0 relays are not available in this edition".into()),
+            Some(v) => edition::check_endpoint(v).err().map(|e| format!("{e:#}")),
+        }
+    }
+
+    /// Persist the configuration (used by `agonso config set`).
+    pub fn save(&self, paths: &Paths) -> Result<()> {
+        write_json(&paths.config(), self)
+    }
+}
+
+/// How local clients find and authenticate to a running daemon
+/// (`control.json`, readable only by the user).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ControlInfo {
+    pub port: u16,
+    pub token: String,
+    pub pid: u32,
+    pub version: String,
+}
+
+impl ControlInfo {
+    pub fn read(paths: &Paths) -> Result<Option<Self>> {
+        read_json(&paths.control())
+    }
+
+    pub fn base_url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+}
+
+fn default_machine_name() -> String {
+    #[cfg(target_os = "macos")]
+    if let Ok(out) = std::process::Command::new("/usr/sbin/scutil")
+        .args(["--get", "ComputerName"])
+        .output()
+    {
+        let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if out.status.success() && !name.is_empty() {
+            return name;
+        }
+    }
+    std::process::Command::new("/bin/hostname")
+        .output()
+        .ok()
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .trim()
+                .trim_end_matches(".local")
+                .to_string()
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "machine".to_string())
+}
+
+fn default_agonso_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(|h| Path::new(&h).join("Agonso"))
+        .unwrap_or_else(|| PathBuf::from("Agonso"))
+}
+
+fn default_workshop_dir() -> PathBuf {
+    default_agonso_dir().join("Workshop")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relay_selection() {
+        let default = edition::DEFAULT_RELAY_URL.map_or(Relays::Off, Relays::Custom);
+        let mut config = Config::default();
+        assert_eq!(config.relays(), default);
+        assert_eq!(config.relay_problem().is_some(), edition::DEFAULT_RELAY_URL.is_none());
+        config.relay_url = Some("N0".into());
+        let n0 = if edition::PUBLIC_N0_RELAYS { Relays::PublicN0 } else { Relays::Off };
+        assert_eq!(config.relays(), n0);
+        config.relay_url = Some("https://relay.example.com".into());
+        assert_eq!(config.relays(), Relays::Custom("https://relay.example.com"));
+        assert_eq!(config.relay_problem(), None);
+        config.disable_relay = true;
+        assert_eq!(config.relays(), Relays::Off);
+        // Configs written before 0.3.3 store `"relay_url": null`.
+        let old: Config = serde_json::from_value(serde_json::json!({"relay_url": null})).unwrap();
+        assert_eq!(old.relays(), default);
+    }
+}

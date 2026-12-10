@@ -1,0 +1,815 @@
+//! The local control API (HTTP + WebSocket on 127.0.0.1).
+//!
+//! Every request must carry the token from `control.json`, either as
+//! `Authorization: Bearer <token>` or `?token=<token>`. The file is readable
+//! only by the user, so only the user's own processes can drive the daemon.
+
+use std::sync::Arc;
+
+use anyhow::Result;
+use axum::{
+    Json, Router,
+    extract::{
+        Path, Query, Request, State,
+        ws::{Message, WebSocket, WebSocketUpgrade},
+    },
+    http::StatusCode,
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{delete, get, post},
+};
+use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
+use tokio::net::TcpListener;
+use tracing::warn;
+
+use super::types::*;
+use crate::{
+    agents::attach::{AttachHandle, ClientMsg},
+    daemon::Daemon,
+};
+
+type AppState = Arc<Daemon>;
+
+/// Bind the control port, falling back to a random port if it is taken.
+pub async fn bind(port: u16) -> Result<TcpListener> {
+    match TcpListener::bind(("127.0.0.1", port)).await {
+        Ok(listener) => Ok(listener),
+        Err(err) if port != 0 => {
+            warn!("control port {port} unavailable ({err}); using a random port");
+            Ok(TcpListener::bind(("127.0.0.1", 0)).await?)
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+pub async fn serve(listener: TcpListener, daemon: Arc<Daemon>) -> Result<()> {
+    axum::serve(listener, router(daemon)).await?;
+    Ok(())
+}
+
+pub fn router(daemon: Arc<Daemon>) -> Router {
+    let router = Router::new()
+        .route("/v1/status", get(status))
+        .route("/v1/circle/pair/host", post(pair_host))
+        .route("/v1/circle/pair/guest", post(pair_guest))
+        .route("/v1/circle/pair/{job}", get(pair_get).delete(pair_cancel))
+        .route("/v1/circle/pair/{job}/confirm", post(pair_confirm))
+        .route(
+            "/v1/circle/members/{machine}",
+            delete(remove_member).patch(rename_member),
+        )
+        .route("/v1/circle/leave", post(leave))
+        .route("/v1/services", get(services).post(expose))
+        .route("/v1/services/candidates", get(service_candidates))
+        .route("/v1/services/{name}", delete(unexpose))
+        .route("/v1/models", get(models))
+        .route("/v1/models/share", post(share_model))
+        .route("/v1/models/share/{server}", delete(unshare_model))
+        .route(
+            "/v1/models/register/{server}",
+            post(register_model_server).delete(forget_model_server_key),
+        )
+        .route("/v1/desktop", get(desktop_status))
+        .route(
+            "/v1/desktop/share",
+            post(desktop_share).delete(desktop_unshare),
+        )
+        .route("/v1/desktop/open", post(desktop_open))
+        .route("/v1/integrations", get(integrations).post(set_integration))
+        .route("/v1/vscode/open", post(vscode_open))
+        .route("/v1/ssh", get(ssh_view))
+        .route("/v1/ssh/share", post(ssh_share))
+        .route("/v1/tunnel/{machine}/{service}", get(tunnel))
+        .route("/v1/projects", get(projects))
+        .route("/v1/projects/share", post(share_project))
+        .route("/v1/projects/unshare", post(unshare_project))
+        .route("/v1/projects/mount", post(mount_project))
+        .route("/v1/projects/unmount", post(unmount_project))
+        .route("/v1/projects/move", post(move_work))
+        .route("/v1/forwards", post(forward))
+        .route("/v1/forwards/{port}", delete(unforward))
+        .route("/v1/workshop", get(workshop))
+        .route("/v1/workshop/approve", post(workshop_approve))
+        .route("/v1/workshop/sync", post(workshop_sync))
+        .route("/v1/workshop/history", get(workshop_history))
+        .route("/v1/workshop/restore", post(workshop_restore))
+        .route("/v1/workshop/link", post(workshop_link))
+        .route("/v1/workshop/git", post(workshop_git))
+        .route("/v1/doctor", get(doctor))
+        .route("/v1/update", get(update))
+        .route("/v1/update/check", post(update_check))
+        .route("/v1/update/install", post(update_install))
+        .route("/v1/update/restart", post(update_restart))
+        .route("/v1/approvals", get(approvals).post(approve_on))
+        .route("/v1/approvals/content", get(approval_content))
+        .route("/v1/network/changed", post(network_changed))
+        .route("/v1/agents", get(agents).post(start_agent))
+        .route("/v1/console", get(console))
+        .route("/v1/credentials", get(credentials).post(set_credential))
+        .route("/v1/credentials/{name}", delete(remove_credential))
+        .route("/v1/context", get(context))
+        .route("/v1/external", get(external))
+        .route("/v1/external/resume", post(external_resume))
+        .route("/v1/external/{machine}/{id}", get(external_transcript))
+        .route("/v1/agents/{machine}/{id}/input", post(agent_input))
+        .route("/v1/agents/{machine}/{id}/stop", post(agent_stop))
+        .route("/v1/agents/{machine}/{id}/peek", get(agent_peek))
+        .route("/v1/agents/{machine}/{id}/attach", get(agent_attach))
+        .route("/v1/config", get(get_config).patch(patch_config))
+        .route(
+            "/v1/machines/{machine}/config",
+            get(machine_config).patch(patch_machine_config),
+        )
+        .route(
+            "/v1/circle/config",
+            axum::routing::patch(patch_circle_config),
+        )
+        .route("/v1/shutdown", post(shutdown));
+    // Relay usage and plans: only in editions that have them (404 elsewhere,
+    // which the apps read as "no usage API").
+    let router = if crate::edition::RELAY_PLANS {
+        router
+            .route("/v1/usage", get(usage))
+            .route("/v1/usage/refresh", post(usage_refresh))
+            .route("/v1/license/appstore", post(license_appstore))
+    } else {
+        router
+    };
+    router
+        .layer(middleware::from_fn_with_state(daemon.clone(), auth))
+        .with_state(daemon)
+}
+
+async fn auth(State(daemon): State<AppState>, request: Request, next: Next) -> Response {
+    let header_ok = request
+        .headers()
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .is_some_and(|t| constant_time_eq(t.as_bytes(), daemon.token().as_bytes()));
+    let query_ok = request.uri().query().is_some_and(|q| {
+        q.split('&').any(|kv| {
+            kv.strip_prefix("token=")
+                .is_some_and(|t| constant_time_eq(t.as_bytes(), daemon.token().as_bytes()))
+        })
+    });
+    if header_ok || query_ok {
+        next.run(request).await
+    } else {
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(ErrorBody {
+                error: "missing or invalid token".into(),
+            }),
+        )
+            .into_response()
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Errors become `400 {"error": "..."}`.
+struct ApiError(anyhow::Error);
+
+impl<E: Into<anyhow::Error>> From<E> for ApiError {
+    fn from(err: E) -> Self {
+        ApiError(err.into())
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorBody {
+                error: format!("{:#}", self.0),
+            }),
+        )
+            .into_response()
+    }
+}
+
+type ApiResult<T> = Result<Json<T>, ApiError>;
+
+async fn status(State(d): State<AppState>) -> Json<StatusView> {
+    Json(d.status().await)
+}
+
+async fn usage(State(d): State<AppState>) -> Json<UsageView> {
+    Json(d.usage_view())
+}
+
+async fn usage_refresh(State(d): State<AppState>) -> Json<UsageView> {
+    Json(d.refresh_usage().await)
+}
+
+/// The Worker's verdict passes through: `422` for a transaction it refused,
+/// `400` for a bad request here, `502` when the Worker failed or is unreachable.
+async fn license_appstore(
+    State(d): State<AppState>,
+    Json(body): Json<AppStoreLicenseRequest>,
+) -> Response {
+    match d.submit_appstore_license(&body.signed_transaction).await {
+        Ok(view) => Json(view).into_response(),
+        Err(err) => {
+            let status = match err.status {
+                Some(400) => StatusCode::BAD_REQUEST,
+                Some(422) => StatusCode::UNPROCESSABLE_ENTITY,
+                _ => StatusCode::BAD_GATEWAY,
+            };
+            (status, Json(ErrorBody { error: err.message })).into_response()
+        }
+    }
+}
+
+async fn pair_host(State(d): State<AppState>) -> ApiResult<PairingView> {
+    Ok(Json(d.pair_host().await?))
+}
+
+async fn pair_guest(
+    State(d): State<AppState>,
+    Json(body): Json<GuestPairRequest>,
+) -> ApiResult<PairingView> {
+    Ok(Json(d.pair_guest(&body.code).await?))
+}
+
+async fn pair_get(State(d): State<AppState>, Path(job): Path<String>) -> ApiResult<PairingView> {
+    Ok(Json(d.pairing(&job)?))
+}
+
+async fn pair_cancel(
+    State(d): State<AppState>,
+    Path(job): Path<String>,
+) -> ApiResult<serde_json::Value> {
+    d.pair_cancel(&job)?;
+    Ok(Json(serde_json::json!({"ok": true})))
+}
+
+async fn pair_confirm(
+    State(d): State<AppState>,
+    Path(job): Path<String>,
+    Json(body): Json<ConfirmRequest>,
+) -> ApiResult<PairingView> {
+    Ok(Json(d.pair_confirm(&job, body.accept).await?))
+}
+
+async fn remove_member(
+    State(d): State<AppState>,
+    Path(machine): Path<String>,
+) -> ApiResult<serde_json::Value> {
+    d.remove_member(&machine).await?;
+    Ok(Json(serde_json::json!({"ok": true})))
+}
+
+#[derive(Deserialize)]
+struct RenameBody {
+    name: String,
+}
+
+async fn rename_member(
+    State(d): State<AppState>,
+    Path(machine): Path<String>,
+    Json(body): Json<RenameBody>,
+) -> ApiResult<serde_json::Value> {
+    d.rename_member(&machine, &body.name)?;
+    Ok(Json(serde_json::json!({"ok": true})))
+}
+
+async fn leave(State(d): State<AppState>) -> ApiResult<serde_json::Value> {
+    d.leave_circle().await?;
+    Ok(Json(serde_json::json!({"ok": true})))
+}
+
+async fn services(State(d): State<AppState>) -> Json<ServicesView> {
+    Json(d.services_view().await)
+}
+
+async fn expose(
+    State(d): State<AppState>,
+    Json(body): Json<ExposeRequest>,
+) -> ApiResult<crate::services::ServiceInfo> {
+    Ok(Json(d.expose(body)?))
+}
+
+async fn unexpose(
+    State(d): State<AppState>,
+    Path(name): Path<String>,
+) -> ApiResult<serde_json::Value> {
+    let removed = d.unexpose(&name)?;
+    Ok(Json(serde_json::json!({"removed": removed})))
+}
+
+async fn service_candidates(State(d): State<AppState>) -> Json<Vec<crate::services::ServiceInfo>> {
+    Json(d.service_candidates().await)
+}
+
+async fn models(State(d): State<AppState>) -> Json<ModelsView> {
+    Json(d.models_view().await)
+}
+
+async fn share_model(
+    State(d): State<AppState>,
+    Json(body): Json<ShareModelRequest>,
+) -> ApiResult<crate::services::ServiceInfo> {
+    Ok(Json(d.share_model(body).await?))
+}
+
+async fn register_model_server(
+    State(d): State<AppState>,
+    Path(server): Path<String>,
+) -> ApiResult<crate::models::ServerAccess> {
+    Ok(Json(d.register_model_server(&server).await?))
+}
+
+async fn forget_model_server_key(
+    State(d): State<AppState>,
+    Path(server): Path<String>,
+) -> ApiResult<crate::models::ServerAccess> {
+    Ok(Json(d.forget_model_server_key(&server)?))
+}
+
+async fn unshare_model(
+    State(d): State<AppState>,
+    Path(server): Path<String>,
+) -> ApiResult<serde_json::Value> {
+    let removed = d.unshare_model(&server).await?;
+    Ok(Json(serde_json::json!({"removed": removed})))
+}
+
+#[derive(Deserialize, Default)]
+struct DesktopShareBody {
+    #[serde(default)]
+    allow: Vec<String>,
+}
+
+async fn desktop_status(State(d): State<AppState>) -> Json<DesktopShareView> {
+    Json(d.desktop_status().await)
+}
+
+async fn desktop_share(
+    State(d): State<AppState>,
+    body: Option<Json<DesktopShareBody>>,
+) -> ApiResult<DesktopShareView> {
+    let allow = body.map(|Json(b)| b.allow).unwrap_or_default();
+    Ok(Json(d.desktop_share(allow).await?))
+}
+
+async fn desktop_unshare(State(d): State<AppState>) -> ApiResult<DesktopShareView> {
+    Ok(Json(d.desktop_unshare().await?))
+}
+
+async fn desktop_open(
+    State(d): State<AppState>,
+    Json(body): Json<DesktopOpenRequest>,
+) -> ApiResult<DesktopOpened> {
+    Ok(Json(d.desktop_open(&body.machine).await?))
+}
+
+async fn forward(
+    State(d): State<AppState>,
+    Json(body): Json<ForwardRequest>,
+) -> ApiResult<ForwardView> {
+    Ok(Json(d.forward(body).await?))
+}
+
+async fn unforward(
+    State(d): State<AppState>,
+    Path(port): Path<u16>,
+) -> ApiResult<serde_json::Value> {
+    let removed = d.unforward(port).await?;
+    Ok(Json(serde_json::json!({"removed": removed})))
+}
+
+async fn vscode_open(
+    State(d): State<AppState>,
+    Json(body): Json<VsCodeOpenRequest>,
+) -> ApiResult<VsCodeOpened> {
+    Ok(Json(d.vscode_open(body).await?))
+}
+
+async fn integrations(
+    State(d): State<AppState>,
+) -> Json<Vec<crate::integrations::IntegrationView>> {
+    Json(d.integrations_view())
+}
+
+async fn set_integration(
+    State(d): State<AppState>,
+    Json(body): Json<IntegrationRequest>,
+) -> ApiResult<Vec<crate::integrations::IntegrationView>> {
+    let d2 = d.clone();
+    let views = tokio::task::spawn_blocking(move || d2.set_integration(body))
+        .await
+        .map_err(|e| anyhow::anyhow!(e))??;
+    Ok(Json(views))
+}
+
+async fn projects(State(d): State<AppState>) -> Json<ProjectsView> {
+    Json(d.projects_view().await)
+}
+
+async fn share_project(
+    State(d): State<AppState>,
+    Json(body): Json<ShareProjectRequest>,
+) -> ApiResult<crate::projects::ProjectInfo> {
+    Ok(Json(d.share_project(body)?))
+}
+
+async fn unshare_project(
+    State(d): State<AppState>,
+    Json(body): Json<UnshareProjectRequest>,
+) -> ApiResult<serde_json::Value> {
+    let removed = d.unshare_project(&body.name)?;
+    Ok(Json(serde_json::json!({"removed": removed})))
+}
+
+async fn mount_project(
+    State(d): State<AppState>,
+    Json(body): Json<MountRequest>,
+) -> ApiResult<MountView> {
+    Ok(Json(d.mount_project(&body.machine, &body.project).await?))
+}
+
+async fn unmount_project(
+    State(d): State<AppState>,
+    Json(body): Json<MountRequest>,
+) -> ApiResult<serde_json::Value> {
+    let removed = d.unmount_project(&body.machine, &body.project).await?;
+    Ok(Json(serde_json::json!({"removed": removed})))
+}
+
+async fn move_work(
+    State(d): State<AppState>,
+    Json(body): Json<MoveRequest>,
+) -> ApiResult<MoveView> {
+    Ok(Json(d.move_work(body).await?))
+}
+
+async fn workshop(State(d): State<AppState>) -> Json<WorkshopView> {
+    Json(d.workshop_view().await)
+}
+
+async fn workshop_approve(
+    State(d): State<AppState>,
+    Json(body): Json<ApproveRequest>,
+) -> ApiResult<WorkshopView> {
+    d.workshop_approve(&body.path)?;
+    Ok(Json(d.workshop_view().await))
+}
+
+async fn workshop_sync(State(d): State<AppState>) -> ApiResult<WorkshopView> {
+    d.workshop_sync_now().await?;
+    Ok(Json(d.workshop_view().await))
+}
+
+#[derive(Deserialize)]
+struct PathQuery {
+    path: String,
+}
+
+async fn workshop_history(
+    State(d): State<AppState>,
+    Query(query): Query<PathQuery>,
+) -> ApiResult<Vec<crate::workshop::HistoryEntry>> {
+    Ok(Json(d.workshop_history(&query.path)?))
+}
+
+async fn workshop_restore(
+    State(d): State<AppState>,
+    Json(body): Json<WorkshopRestoreRequest>,
+) -> ApiResult<serde_json::Value> {
+    d.workshop_restore(&body.path, &body.id)?;
+    Ok(Json(serde_json::json!({"ok": true})))
+}
+
+async fn workshop_link(
+    State(d): State<AppState>,
+    Json(body): Json<WorkshopLinkRequest>,
+) -> ApiResult<WorkshopLinkResult> {
+    Ok(Json(d.workshop_link(body)?))
+}
+
+async fn workshop_git(
+    State(d): State<AppState>,
+    Json(body): Json<crate::control::types::WorkshopGitRequest>,
+) -> ApiResult<WorkshopView> {
+    d.workshop_git_set(body).await?;
+    Ok(Json(d.workshop_view().await))
+}
+
+async fn approvals(State(d): State<AppState>) -> Json<ApprovalsView> {
+    Json(d.approvals_view().await)
+}
+
+async fn approve_on(
+    State(d): State<AppState>,
+    Json(body): Json<ApproveOnRequest>,
+) -> ApiResult<ApprovalsView> {
+    d.approve_on(body.machine.as_deref(), &body.path).await?;
+    Ok(Json(d.approvals_view().await))
+}
+
+#[derive(Deserialize)]
+struct ContentQuery {
+    machine: Option<String>,
+    path: String,
+}
+
+async fn approval_content(
+    State(d): State<AppState>,
+    Query(query): Query<ContentQuery>,
+) -> ApiResult<FileContent> {
+    Ok(Json(
+        d.workshop_file_on(query.machine.as_deref(), &query.path)
+            .await?,
+    ))
+}
+
+async fn network_changed(State(d): State<AppState>) -> Json<serde_json::Value> {
+    d.network_changed().await;
+    Json(serde_json::json!({"ok": true}))
+}
+
+async fn doctor(State(d): State<AppState>) -> Json<DoctorReport> {
+    Json(d.doctor().await)
+}
+
+async fn update(State(d): State<AppState>) -> Json<UpdateView> {
+    Json(d.update_view())
+}
+
+async fn update_check(State(d): State<AppState>) -> ApiResult<UpdateView> {
+    Ok(Json(d.update_check().await?))
+}
+
+async fn update_install(State(d): State<AppState>) -> ApiResult<UpdateView> {
+    Ok(Json(d.update_install().await?))
+}
+
+async fn update_restart(
+    State(d): State<AppState>,
+    body: Option<Json<RestartRequest>>,
+) -> ApiResult<serde_json::Value> {
+    let force = body.map(|Json(r)| r.force).unwrap_or(false);
+    d.update_restart(force)?;
+    Ok(Json(serde_json::json!({"ok": true})))
+}
+
+#[derive(Deserialize)]
+struct PeekQuery {
+    bytes: Option<usize>,
+}
+
+async fn agent_peek(
+    State(d): State<AppState>,
+    Path((machine, id)): Path<(String, String)>,
+    Query(query): Query<PeekQuery>,
+) -> ApiResult<SessionPeek> {
+    let bytes = query.bytes.unwrap_or(8192).clamp(256, 512 * 1024);
+    Ok(Json(d.agent_peek(&machine, &id, bytes).await?))
+}
+
+async fn external(State(d): State<AppState>) -> Json<ExternalView> {
+    Json(d.external_view().await)
+}
+
+#[derive(Deserialize)]
+struct TranscriptQuery {
+    agent: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn external_transcript(
+    State(d): State<AppState>,
+    Path((machine, id)): Path<(String, String)>,
+    Query(query): Query<TranscriptQuery>,
+) -> ApiResult<crate::agents::external::ExternalTranscript> {
+    Ok(Json(
+        d.external_transcript(&machine, query.agent, &id, query.limit)
+            .await?,
+    ))
+}
+
+async fn external_resume(
+    State(d): State<AppState>,
+    Json(body): Json<ExternalResumeRequest>,
+) -> ApiResult<StartedAgent> {
+    Ok(Json(d.external_resume(body).await?))
+}
+
+async fn context(State(d): State<AppState>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "text": d.context_text().await }))
+}
+
+async fn credentials(State(d): State<AppState>) -> Json<CredentialsView> {
+    Json(d.credentials_view().await)
+}
+
+async fn set_credential(
+    State(d): State<AppState>,
+    Json(body): Json<SetCredentialRequest>,
+) -> ApiResult<CredentialsView> {
+    Ok(Json(d.set_credential(body).await?))
+}
+
+async fn remove_credential(
+    State(d): State<AppState>,
+    Path(name): Path<String>,
+) -> ApiResult<CredentialsView> {
+    Ok(Json(d.remove_credential(&name).await?))
+}
+
+async fn console(State(d): State<AppState>) -> Json<ConsoleView> {
+    Json(d.console_view().await)
+}
+
+async fn agents(State(d): State<AppState>) -> Json<AgentsView> {
+    Json(d.agents_view().await)
+}
+
+async fn start_agent(
+    State(d): State<AppState>,
+    Json(body): Json<StartAgentRequest>,
+) -> ApiResult<StartedAgent> {
+    Ok(Json(d.start_agent(body).await?))
+}
+
+async fn agent_input(
+    State(d): State<AppState>,
+    Path((machine, id)): Path<(String, String)>,
+    Json(body): Json<InputRequest>,
+) -> ApiResult<serde_json::Value> {
+    d.agent_input(&machine, &id, &body.text, body.enter).await?;
+    Ok(Json(serde_json::json!({"ok": true})))
+}
+
+async fn agent_stop(
+    State(d): State<AppState>,
+    Path((machine, id)): Path<(String, String)>,
+) -> ApiResult<serde_json::Value> {
+    d.agent_stop(&machine, &id).await?;
+    Ok(Json(serde_json::json!({"ok": true})))
+}
+
+#[derive(Deserialize)]
+struct AttachQuery {
+    cols: Option<u16>,
+    rows: Option<u16>,
+}
+
+async fn agent_attach(
+    State(d): State<AppState>,
+    Path((machine, id)): Path<(String, String)>,
+    Query(query): Query<AttachQuery>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    match d
+        .agent_attach(
+            &machine,
+            &id,
+            query.cols.unwrap_or(0),
+            query.rows.unwrap_or(0),
+        )
+        .await
+    {
+        Ok(handle) => ws.on_upgrade(move |socket| bridge_websocket(socket, handle)),
+        Err(err) => ApiError(err).into_response(),
+    }
+}
+
+async fn ssh_view(State(d): State<AppState>) -> Json<crate::control::types::SshView> {
+    Json(d.ssh_view().await)
+}
+
+async fn ssh_share(
+    State(d): State<AppState>,
+    Json(body): Json<crate::control::types::SshShareRequest>,
+) -> ApiResult<crate::control::types::SshView> {
+    Ok(Json(d.ssh_share(body).await?))
+}
+
+/// A raw byte stream to a circle service over a WebSocket (binary frames),
+/// e.g. ssh's `ProxyCommand agonso pipe <machine> ssh`.
+async fn tunnel(
+    State(d): State<AppState>,
+    Path((machine, service)): Path<(String, String)>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    match d.tunnel(&machine, &service).await {
+        Ok(stream) => ws.on_upgrade(move |socket| bridge_tunnel(socket, stream)),
+        Err(err) => ApiError(err).into_response(),
+    }
+}
+
+async fn bridge_tunnel(socket: WebSocket, stream: crate::services::tunnel::BoxDuplex) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (mut tx, mut rx) = socket.split();
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let outbound = tokio::spawn(async move {
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match reader.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if tx
+                        .send(Message::Binary(buf[..n].to_vec().into()))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = tx.close().await;
+    });
+    while let Some(Ok(msg)) = rx.next().await {
+        match msg {
+            Message::Binary(bytes) => {
+                if writer.write_all(&bytes).await.is_err() {
+                    break;
+                }
+            }
+            Message::Close(_) => break,
+            _ => {}
+        }
+    }
+    let _ = writer.shutdown().await;
+    // Let the remaining output drain; the peer closes its side when done.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), outbound).await;
+}
+
+/// WebSocket ⇄ attach handle: each binary frame is one attach message.
+async fn bridge_websocket(socket: WebSocket, handle: AttachHandle) {
+    let (mut tx, mut rx) = socket.split();
+    let AttachHandle { mut output, input } = handle;
+    let writer = tokio::spawn(async move {
+        while let Some(msg) = output.recv().await {
+            if tx.send(Message::Binary(msg.encode().into())).await.is_err() {
+                break;
+            }
+        }
+        let _ = tx.close().await;
+    });
+    while let Some(Ok(msg)) = rx.next().await {
+        match msg {
+            Message::Binary(bytes) => {
+                if let Ok(msg) = ClientMsg::decode(&bytes) {
+                    let detach = msg == ClientMsg::Detach;
+                    if input.send(msg).await.is_err() || detach {
+                        break;
+                    }
+                }
+            }
+            Message::Close(_) => break,
+            _ => {}
+        }
+    }
+    let _ = input.send(ClientMsg::Detach).await;
+    writer.abort();
+}
+
+async fn get_config(State(d): State<AppState>) -> Json<crate::config::Config> {
+    Json(d.config())
+}
+
+async fn patch_config(
+    State(d): State<AppState>,
+    Json(body): Json<ConfigPatch>,
+) -> ApiResult<crate::config::Config> {
+    Ok(Json(d.patch_config(body)?))
+}
+
+async fn machine_config(
+    State(d): State<AppState>,
+    Path(machine): Path<String>,
+) -> ApiResult<crate::config::Config> {
+    Ok(Json(d.machine_config(&machine).await?))
+}
+
+async fn patch_machine_config(
+    State(d): State<AppState>,
+    Path(machine): Path<String>,
+    Json(body): Json<ConfigPatch>,
+) -> ApiResult<crate::config::Config> {
+    Ok(Json(d.patch_machine_config(&machine, body).await?))
+}
+
+async fn patch_circle_config(
+    State(d): State<AppState>,
+    Json(body): Json<ConfigPatch>,
+) -> ApiResult<Vec<crate::control::types::MachineConfigResult>> {
+    Ok(Json(d.patch_circle_config(body).await?))
+}
+
+async fn shutdown(State(d): State<AppState>) -> Json<serde_json::Value> {
+    let daemon = d.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        daemon.request_shutdown();
+    });
+    Json(serde_json::json!({"ok": true}))
+}

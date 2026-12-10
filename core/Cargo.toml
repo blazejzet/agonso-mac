@@ -1,0 +1,58 @@
+[workspace]
+resolver = "3"
+members = ["crates/agonso-core", "crates/agonso-cli"]
+
+[workspace.package]
+version = "0.6.7"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+repository = "https://github.com/blazejzet/agonso-mac"
+
+
+[workspace.dependencies]
+agonso-core = { path = "crates/agonso-core" }
+anyhow = "1"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["ws"] }
+base64 = "0.22"
+bytes = "1"
+chacha20poly1305 = "0.10"
+clap = { version = "4", features = ["derive", "env"] }
+crossterm = "0.29"
+futures-util = { version = "0.3", features = ["sink"] }
+hex = "0.4"
+hkdf = "0.12"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+iroh = "1.5"
+libc = "0.2"
+nfsserve = "0.11"
+portable-pty = "0.9"
+rand = "0.9"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tar = "0.4"
+flate2 = "1"
+sha2 = "0.10"
+spake2 = "0.4"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = { version = "0.27", features = ["__rustls-tls"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+walkdir = "2"
+vt100 = "0.16"
+security-framework = "3"
+webpki-roots = "1"
+
+[profile.release]
+# Small binaries: release files are served from agonso.com (25 MiB per file).
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = true

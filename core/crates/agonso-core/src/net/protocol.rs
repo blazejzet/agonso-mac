@@ -1,0 +1,279 @@
+//! Peer-to-peer wire protocol.
+//!
+//! One QUIC connection per peer pair (ALPN [`ALPN`]); every operation opens a
+//! new bidirectional stream whose first frame is a JSON [`Request`]. The
+//! responder answers with a JSON [`Response`] frame. Some requests then switch
+//! the stream to raw bytes (TCP tunnels, file transfer) or to binary
+//! [`crate::agents::attach`] frames (agent sessions).
+//!
+//! Frames are `u32` big-endian length + payload.
+
+use anyhow::{Context, Result, bail};
+use iroh::EndpointAddr;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+use crate::{
+    agents::{AdapterInfo, SessionInfo, StartAgent},
+    circle::CircleLog,
+    projects::{
+        ProjectSummary,
+        fs::{FsOp, FsReply},
+        handoff::{HandoffOffer, HandoffRequest, HandoffResult},
+    },
+    services::ServiceInfo,
+    workshop::Manifest,
+};
+
+/// ALPN of the Agonso peer protocol. Bump the suffix on breaking changes.
+pub const ALPN: &[u8] = b"agonso/peer/1";
+
+/// Largest JSON frame we accept (manifests and logs are small).
+const MAX_FRAME: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Request {
+    /// Who are you, what do you offer me? → [`Response::Status`]
+    Status,
+    /// Send me your full circle log. → [`Response::Log`]
+    Log,
+    /// Open a TCP tunnel to one of your exposed services. → `Ok`, then raw bytes.
+    Tcp { service: String },
+    /// Send me your workshop manifest. → [`Response::Manifest`]
+    WorkshopManifest,
+    /// Send me a workshop file's content. → `Ok`, then raw bytes until finish.
+    WorkshopFile { path: String, hash: String },
+    /// Start an agent session on your machine. → [`Response::AgentStarted`]
+    AgentStart(StartAgent),
+    /// Stop one of your agent sessions. → `Ok`
+    AgentStop { id: String },
+    /// Type text into one of your agent sessions. → `Ok`
+    AgentInput { id: String, data: String },
+    /// Attach to one of your agent sessions. → `Ok`, then attach frames.
+    AgentAttach {
+        id: String,
+        cols: u16,
+        rows: u16,
+        /// Peek mode: send only the last `tail` bytes of scrollback and don't
+        /// count as a viewer.
+        #[serde(default)]
+        tail: Option<u32>,
+    },
+    /// Ask the controller to record a new name for the requesting machine. → `Ok`
+    RenameSelf { name: String },
+    /// Approve a workshop file on the responder (controller or allowed approvers only). → `Ok`
+    WorkshopApprove { path: String },
+    /// A file operation on one of your shared projects (see
+    /// [`crate::projects::fs`]). Raw payload bytes may follow. → [`Response::Fs`]
+    Fs { project: String, op: FsOp },
+    /// Receive a project handed off to you; an archive follows. →
+    /// [`Response::HandoffDone`] (see [`crate::projects::handoff`])
+    HandoffReceive(Box<HandoffOffer>),
+    /// Move your project (and agent session) to another machine. →
+    /// [`Response::HandoffDone`]
+    HandoffStart(HandoffRequest),
+    /// Something you see of me changed (services, sessions): poll me now. → `Ok`
+    Changed,
+    /// Start (or reuse) VS Code's web server for a folder of yours and let
+    /// me use it. → [`Response::CodeServer`]
+    CodeServer { path: String },
+    /// Send me your settings (controller only). → [`Response::Config`]
+    GetConfig,
+    /// Change your settings (controller only). → [`Response::Config`]
+    PatchConfig(Box<crate::control::types::ConfigPatch>),
+    /// What one of your agent sessions' terminal shows, rendered.
+    /// → [`Response::Peek`]
+    AgentPeek { id: String, bytes: u32 },
+    /// List agent sessions running outside Agonso, if you show them to me.
+    /// → [`Response::External`]
+    ExternalList,
+    /// One of those sessions' recent messages. → [`Response::Transcript`]
+    ExternalTranscript {
+        #[serde(default)]
+        agent: Option<String>,
+        id: String,
+        limit: u32,
+    },
+    /// Continue one of those sessions in an Agonso session on your machine.
+    /// → [`Response::AgentStarted`]
+    ExternalResume {
+        #[serde(default)]
+        agent: Option<String>,
+        id: String,
+        #[serde(default)]
+        fork: Option<bool>,
+        cols: u16,
+        rows: u16,
+    },
+}
+
+impl Request {
+    /// QUIC send priority for this request's stream (both directions).
+    ///
+    /// Bulk transfers yield to control traffic: over a slow or rate-limited
+    /// relay, a screen-sharing tunnel must not starve status checks.
+    pub fn priority(&self) -> i32 {
+        match self {
+            Request::Tcp { .. } => -10,
+            Request::HandoffReceive(_) => -8,
+            Request::WorkshopFile { .. } => -5,
+            Request::Fs { .. } => -2,
+            _ => 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)] // Status is boxed; Log/Manifest are rare and short-lived
+pub enum Response {
+    Ok,
+    Error {
+        message: String,
+    },
+    Status(Box<PeerStatus>),
+    Log(CircleLog),
+    Manifest(Manifest),
+    AgentStarted(SessionInfo),
+    Fs(FsReply),
+    HandoffDone(HandoffResult),
+    CodeServer(CodeServerInfo),
+    Config(Box<crate::config::Config>),
+    /// `shared` is false when the responder doesn't show them to you.
+    External {
+        shared: bool,
+        sessions: Vec<crate::agents::external::ExternalSession>,
+    },
+    Transcript(Box<crate::agents::external::ExternalTranscript>),
+    Peek(crate::control::types::SessionPeek),
+}
+
+/// Where a machine's VS Code web server is (see `daemon::vscode`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodeServerInfo {
+    /// Service to forward (`vscode`).
+    pub service: String,
+    /// Connection token (`?tkn=`).
+    pub token: String,
+    /// The folder, resolved on that machine.
+    pub path: String,
+}
+
+impl Response {
+    pub fn error(err: impl std::fmt::Display) -> Self {
+        Response::Error {
+            message: err.to_string(),
+        }
+    }
+
+    /// Turn `Error` into `Err`, pass everything else through.
+    pub fn into_result(self) -> Result<Response> {
+        match self {
+            Response::Error { message } => bail!("{message}"),
+            other => Ok(other),
+        }
+    }
+}
+
+/// What a peer reports about itself (filtered for the requester).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerStatus {
+    pub name: String,
+    pub version: String,
+    pub platform: String,
+    pub addr: EndpointAddr,
+    /// `(length, head hash)` of the peer's circle log.
+    pub circle_head: (u64, String),
+    /// Services this peer exposes *to the requester*.
+    pub services: Vec<ServiceInfo>,
+    /// Agent CLIs available on the peer.
+    pub adapters: Vec<AdapterInfo>,
+    /// Agent sessions running on the peer.
+    pub sessions: Vec<SessionInfo>,
+    /// Whether the peer accepts agent sessions started from other machines.
+    pub accepts_remote_agents: bool,
+    /// Digest of the peer's workshop manifest; differs from ours → sync.
+    pub workshop_digest: String,
+    /// Workshop files waiting for approval on the peer.
+    #[serde(default)]
+    pub pending_approvals: Vec<PendingApproval>,
+    /// Whether the peer accepts workshop approvals from the requester.
+    #[serde(default)]
+    pub accepts_approvals_from_you: bool,
+    /// `desktop` or `mobile`.
+    /// Named `device_kind` because `kind` is the `Response` enum's tag.
+    #[serde(default = "default_kind")]
+    pub device_kind: String,
+    /// Project folders this peer shares *with the requester*.
+    #[serde(default)]
+    pub projects: Vec<ProjectSummary>,
+    /// SSH user, client key and host keys (see [`crate::ssh`]).
+    #[serde(default)]
+    pub ssh: Option<crate::ssh::SshPeerInfo>,
+}
+
+fn default_kind() -> String {
+    "desktop".to_string()
+}
+
+/// A workshop file waiting for approval.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingApproval {
+    pub path: String,
+    pub author: crate::MachineId,
+    pub version: u64,
+    pub size: u64,
+}
+
+pub async fn write_frame<W: AsyncWrite + Unpin, T: Serialize>(
+    writer: &mut W,
+    value: &T,
+) -> Result<()> {
+    let bytes = serde_json::to_vec(value)?;
+    writer.write_u32(bytes.len() as u32).await?;
+    writer.write_all(&bytes).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+pub async fn read_frame<R: AsyncRead + Unpin, T: DeserializeOwned>(reader: &mut R) -> Result<T> {
+    let len = reader.read_u32().await.context("reading frame length")? as usize;
+    if len > MAX_FRAME {
+        bail!("frame too large: {len} bytes");
+    }
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf).await.context("reading frame")?;
+    serde_json::from_slice(&buf).context("decoding frame")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Field names inside `Response` variants must not collide with its tag.
+    #[test]
+    fn status_response_roundtrips() {
+        let key = iroh::SecretKey::generate();
+        let status = PeerStatus {
+            name: "studio".into(),
+            version: "0".into(),
+            platform: "macos".into(),
+            addr: iroh::EndpointAddr::new(key.public()),
+            circle_head: (1, "x".into()),
+            services: vec![],
+            adapters: vec![],
+            sessions: vec![],
+            accepts_remote_agents: false,
+            workshop_digest: String::new(),
+            pending_approvals: vec![],
+            accepts_approvals_from_you: false,
+            device_kind: "desktop".into(),
+            projects: vec![],
+            ssh: None,
+        };
+        let json = serde_json::to_vec(&Response::Status(Box::new(status))).unwrap();
+        let back: Response = serde_json::from_slice(&json).unwrap();
+        assert!(matches!(back, Response::Status(s) if s.device_kind == "desktop"));
+    }
+}

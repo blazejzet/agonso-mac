@@ -1,0 +1,245 @@
+//! Live circle context for every Claude Code session, also the ones Agonso
+//! did not start (VS Code, Xcode, a terminal): a `SessionStart` hook in
+//! `~/.claude/settings.json` that runs `agonso context --hook`, whose output
+//! Claude Code adds to the conversation (machines online, sessions elsewhere,
+//! services, models).
+//!
+//! Agonso's entry is recognized by its command (`… context --hook`); hooks
+//! the user wrote are never changed. A backup of the file is kept the first
+//! time it is changed.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use serde_json::{Map, Value, json};
+
+use super::{ServerCommand, backup_once, write_atomic};
+
+const EVENT: &str = "SessionStart";
+/// What marks Agonso's hook command.
+const MARK: &str = " context --hook";
+/// Seconds Claude Code waits for the hook.
+const TIMEOUT_SECS: u64 = 5;
+
+pub fn settings_path(home: &Path) -> PathBuf {
+    home.join(".claude/settings.json")
+}
+
+/// The hook command for `server` (the agonso binary).
+pub fn command(server: &ServerCommand) -> String {
+    let exe = shell_quote(&server.command);
+    let env: String = server
+        .env
+        .iter()
+        .map(|(k, v)| format!("{k}={} ", shell_quote(v)))
+        .collect();
+    format!("{env}{exe}{MARK}")
+}
+
+fn shell_quote(s: &str) -> String {
+    if s.chars()
+        .all(|c| c.is_ascii_alphanumeric() || "/._-+".contains(c))
+    {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+fn is_ours(hook: &Value) -> bool {
+    hook.get("command")
+        .and_then(Value::as_str)
+        .is_some_and(|c| c.contains("agonso") && c.ends_with(MARK))
+}
+
+fn load(path: &Path) -> Result<Map<String, Value>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
+        Err(err) => return Err(err).with_context(|| format!("reading {}", path.display())),
+    };
+    if text.trim().is_empty() {
+        return Ok(Map::new());
+    }
+    match serde_json::from_str(&text) {
+        Ok(Value::Object(root)) => Ok(root),
+        Ok(_) => bail!("{} is not a JSON object", path.display()),
+        Err(_) => bail!(
+            "{} is not plain JSON; Agonso's session hook was not added",
+            path.display()
+        ),
+    }
+}
+
+/// Remove Agonso's hooks from `root`; returns whether anything was removed.
+fn strip(root: &mut Map<String, Value>) -> bool {
+    let Some(Value::Array(groups)) = root
+        .get_mut("hooks")
+        .and_then(|h| h.as_object_mut())
+        .and_then(|h| h.get_mut(EVENT))
+    else {
+        return false;
+    };
+    let mut removed = false;
+    for group in groups.iter_mut() {
+        if let Some(Value::Array(hooks)) = group.get_mut("hooks") {
+            let before = hooks.len();
+            hooks.retain(|h| !is_ours(h));
+            removed |= hooks.len() != before;
+        }
+    }
+    groups.retain(|g| {
+        g.get("hooks")
+            .and_then(Value::as_array)
+            .is_none_or(|h| !h.is_empty())
+    });
+    if groups.is_empty()
+        && let Some(hooks) = root.get_mut("hooks").and_then(|h| h.as_object_mut())
+    {
+        hooks.remove(EVENT);
+        if hooks.is_empty() {
+            root.remove("hooks");
+        }
+    }
+    removed
+}
+
+/// Whether Agonso's hook with exactly `command` is in place.
+pub fn installed(home: &Path, server: &ServerCommand) -> bool {
+    let wanted = command(server);
+    load(&settings_path(home)).is_ok_and(|root| {
+        root.get("hooks")
+            .and_then(|h| h.get(EVENT))
+            .and_then(Value::as_array)
+            .is_some_and(|groups| {
+                groups.iter().any(|g| {
+                    g.get("hooks")
+                        .and_then(Value::as_array)
+                        .is_some_and(|hooks| {
+                            hooks.iter().any(|h| {
+                                is_ours(h)
+                                    && h.get("command").and_then(Value::as_str) == Some(&wanted)
+                            })
+                        })
+                })
+            })
+    })
+}
+
+/// Add (or update) Agonso's hook. Returns whether the file changed.
+pub fn upsert(home: &Path, server: &ServerCommand) -> Result<bool> {
+    if installed(home, server) {
+        return Ok(false);
+    }
+    let path = settings_path(home);
+    let mut root = load(&path)?;
+    strip(&mut root);
+    let hooks = root
+        .entry("hooks")
+        .or_insert_with(|| Value::Object(Map::new()));
+    let Value::Object(hooks) = hooks else {
+        bail!("\"hooks\" in {} is not an object", path.display());
+    };
+    let groups = hooks
+        .entry(EVENT)
+        .or_insert_with(|| Value::Array(Vec::new()));
+    let Value::Array(groups) = groups else {
+        bail!("\"hooks.{EVENT}\" in {} is not a list", path.display());
+    };
+    groups.push(json!({
+        "hooks": [{
+            "type": "command",
+            "command": command(server),
+            "timeout": TIMEOUT_SECS,
+        }]
+    }));
+    save(&path, root)?;
+    Ok(true)
+}
+
+/// Remove Agonso's hook. Returns whether the file changed.
+pub fn remove(home: &Path) -> Result<bool> {
+    let path = settings_path(home);
+    if !path.exists() {
+        return Ok(false);
+    }
+    let mut root = load(&path)?;
+    if !strip(&mut root) {
+        return Ok(false);
+    }
+    save(&path, root)?;
+    Ok(true)
+}
+
+fn save(path: &Path, root: Map<String, Value>) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    backup_once(path);
+    let mut text = serde_json::to_string_pretty(&Value::Object(root))?;
+    text.push('\n');
+    write_atomic(path, &text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn server() -> ServerCommand {
+        ServerCommand {
+            command: "/Applications/Agonso.app/Contents/Helpers/agonso".into(),
+            args: vec!["mcp".into()],
+            env: vec![],
+        }
+    }
+
+    #[test]
+    fn adds_updates_and_removes_only_its_own_hook() {
+        let home = tempfile::tempdir().unwrap();
+        let path = settings_path(home.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"model":"opus","hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"echo mine"}]}]}}"#,
+        )
+        .unwrap();
+        assert!(upsert(home.path(), &server()).unwrap());
+        assert!(installed(home.path(), &server()));
+        assert!(!upsert(home.path(), &server()).unwrap());
+        // A moved binary replaces the old entry instead of adding a second one.
+        let moved = ServerCommand {
+            command: "/opt/homebrew/bin/agonso".into(),
+            ..server()
+        };
+        assert!(upsert(home.path(), &moved).unwrap());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches("context --hook").count(), 1);
+        assert!(text.contains("echo mine") && text.contains("\"model\""));
+        assert!(remove(home.path()).unwrap());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("context --hook") && text.contains("echo mine"));
+        assert!(!remove(home.path()).unwrap());
+    }
+
+    #[test]
+    fn removing_the_last_hook_removes_the_empty_sections() {
+        let home = tempfile::tempdir().unwrap();
+        assert!(upsert(home.path(), &server()).unwrap());
+        assert!(remove(home.path()).unwrap());
+        let text = std::fs::read_to_string(settings_path(home.path())).unwrap();
+        assert!(!text.contains("hooks"));
+    }
+
+    #[test]
+    fn quotes_paths_with_spaces() {
+        let s = ServerCommand {
+            command: "/Users/a b/agonso".into(),
+            args: vec![],
+            env: vec![("AGONSO_HOME".into(), "/tmp/x".into())],
+        };
+        assert_eq!(
+            command(&s),
+            "AGONSO_HOME=/tmp/x '/Users/a b/agonso' context --hook"
+        );
+    }
+}

@@ -1,0 +1,320 @@
+//! Optional external storage of the workshop in a git repository.
+//!
+//! With `workshop_git_remote` set, the workshop directory is a git work tree
+//! (`.git` is hidden, so it never syncs to the circle). Every round commits
+//! what changed, merges the remote branch (local content wins conflicts) and
+//! pushes. Changes made in the repository elsewhere (e.g. on GitHub) land in
+//! the workshop and sync to the circle like local edits. [`super::VERSIONS_DIR`]
+//! stays out of the repository: git has the history.
+//!
+//! Git runs non-interactively with the user's own credentials (SSH keys,
+//! credential helper); a remote that needs a password fails with an error
+//! instead of waiting for input.
+
+use std::{
+    path::Path,
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use serde::{Deserialize, Serialize};
+
+/// Longest a single git command may take (network operations included).
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Result of the last round, for the workshop view.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitState {
+    pub remote: String,
+    pub branch: String,
+    /// Unix time of the last successful round.
+    #[serde(default)]
+    pub synced_at: Option<u64>,
+    /// Short hash of the commit last pushed.
+    #[serde(default)]
+    pub commit: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// Accept the usual remote forms only: `https://`, `http://`, `ssh://`,
+/// `git://`, `file://`, scp-like `user@host:path`, or an absolute path.
+pub fn validate_remote(remote: &str) -> Result<()> {
+    let remote = remote.trim();
+    ensure!(!remote.is_empty(), "the git remote is empty");
+    ensure!(
+        !remote.starts_with('-') && !remote.chars().any(|c| c.is_control() || c == ' '),
+        "invalid git remote {remote}"
+    );
+    let scheme_ok = ["https://", "http://", "ssh://", "git://", "file://"]
+        .iter()
+        .any(|s| remote.starts_with(s));
+    let scp_like = !remote.contains("://")
+        && remote.split_once(':').is_some_and(|(host, path)| {
+            !host.is_empty() && !host.contains('/') && !path.is_empty()
+        });
+    ensure!(
+        scheme_ok || scp_like || remote.starts_with('/'),
+        "unsupported git remote {remote} (use https://, ssh://, user@host:path or a path)"
+    );
+    Ok(())
+}
+
+/// Branch names: letters, digits, `-`, `_`, `.`, `/`.
+pub fn validate_branch(branch: &str) -> Result<()> {
+    ensure!(
+        !branch.is_empty()
+            && !branch.starts_with(['-', '/', '.'])
+            && !branch.contains("..")
+            && branch
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_./".contains(c)),
+        "invalid git branch {branch}"
+    );
+    Ok(())
+}
+
+/// One round: commit local changes, merge the remote branch, push.
+/// Returns the short hash of `HEAD` afterwards.
+pub fn sync(dir: &Path, remote: &str, branch: &str, machine: &str) -> Result<String> {
+    validate_remote(remote)?;
+    validate_branch(branch)?;
+    let git = Git { dir };
+    if !dir.join(".git").exists() {
+        git.run(&["init", "-q"])?;
+    }
+    git.run(&["symbolic-ref", "HEAD", &format!("refs/heads/{branch}")])?;
+    exclude(dir)?;
+    match git.output(&["remote", "get-url", "origin"]) {
+        Ok(url) if url.trim() == remote => {}
+        Ok(_) => git.run(&["remote", "set-url", "origin", remote])?,
+        Err(_) => git.run(&["remote", "add", "origin", remote])?,
+    }
+
+    git.run(&["add", "-A"])?;
+    if !git.succeeds(&["diff", "--cached", "--quiet"]) {
+        let changed = git.output(&["diff", "--cached", "--name-only"])?;
+        let files: Vec<&str> = changed.lines().collect();
+        let message = format!(
+            "Workshop from {machine}: {}{}",
+            files.iter().take(5).copied().collect::<Vec<_>>().join(", "),
+            if files.len() > 5 {
+                format!(" and {} more", files.len() - 5)
+            } else {
+                String::new()
+            }
+        );
+        git.commit(&message, machine)?;
+    }
+
+    git.run(&["fetch", "-q", "origin"])?;
+    let remote_ref = format!("refs/remotes/origin/{branch}");
+    if git.succeeds(&["rev-parse", "-q", "--verify", &remote_ref]) {
+        let has_head = git.succeeds(&["rev-parse", "-q", "--verify", "HEAD"]);
+        if !has_head {
+            // An empty workshop adopts the repository as it is.
+            git.run(&["reset", "-q", "--hard", &remote_ref])?;
+        } else if let Err(err) = git.run(&[
+            "-c",
+            &format!("user.name=Agonso ({machine})"),
+            "-c",
+            "user.email=agonso@localhost",
+            "merge",
+            "-q",
+            "--no-edit",
+            "-X",
+            "ours",
+            "--allow-unrelated-histories",
+            &remote_ref,
+        ]) {
+            let _ = git.run(&["merge", "--abort"]);
+            return Err(err.context(format!("merging {branch} from the remote")));
+        }
+    }
+    if git.succeeds(&["rev-parse", "-q", "--verify", "HEAD"]) {
+        git.run(&["push", "-q", "origin", &format!("HEAD:refs/heads/{branch}")])?;
+        git.output(&["rev-parse", "--short", "HEAD"])
+            .map(|s| s.trim().to_string())
+    } else {
+        Ok(String::new())
+    }
+}
+
+/// Keep Agonso's own folders and macOS litter out of the repository.
+fn exclude(dir: &Path) -> Result<()> {
+    let file = dir.join(".git/info/exclude");
+    let wanted = [format!("/{}/", super::VERSIONS_DIR), ".DS_Store".into()];
+    let current = std::fs::read_to_string(&file).unwrap_or_default();
+    let missing: Vec<&String> = wanted
+        .iter()
+        .filter(|w| !current.lines().any(|l| l.trim() == w.as_str()))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    if let Some(parent) = file.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut text = current;
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    for line in missing {
+        text.push_str(line);
+        text.push('\n');
+    }
+    std::fs::write(&file, text).with_context(|| format!("writing {}", file.display()))
+}
+
+struct Git<'a> {
+    dir: &'a Path,
+}
+
+impl Git<'_> {
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new("git");
+        command
+            .arg("-C")
+            .arg(self.dir)
+            .args(["-c", "protocol.ext.allow=never", "-c", "core.quotepath=off"])
+            .args(args)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
+            .stdin(Stdio::null());
+        command
+    }
+
+    fn output(&self, args: &[&str]) -> Result<String> {
+        let mut child = self
+            .command(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("running git (is it installed? xcode-select --install)")?;
+        let started = Instant::now();
+        loop {
+            if child.try_wait()?.is_some() {
+                break;
+            }
+            if started.elapsed() > COMMAND_TIMEOUT {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("git {} timed out", args.join(" "));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let out = child.wait_with_output()?;
+        if out.status.success() {
+            return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let message = stderr
+            .lines()
+            .map(str::trim)
+            .rfind(|l| !l.is_empty() && !l.starts_with("hint:"))
+            .unwrap_or("failed")
+            .to_string();
+        Err(anyhow!(
+            "git {}: {message}",
+            args.first().copied().unwrap_or("")
+        ))
+    }
+
+    fn run(&self, args: &[&str]) -> Result<()> {
+        self.output(args).map(|_| ())
+    }
+
+    fn succeeds(&self, args: &[&str]) -> bool {
+        self.output(args).is_ok()
+    }
+
+    fn commit(&self, message: &str, machine: &str) -> Result<()> {
+        self.run(&[
+            "-c",
+            &format!("user.name=Agonso ({machine})"),
+            "-c",
+            "user.email=agonso@localhost",
+            "commit",
+            "-q",
+            "--no-verify",
+            "-m",
+            message,
+        ])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remotes_are_validated() {
+        for ok in [
+            "https://github.com/me/workshop.git",
+            "git@github.com:me/workshop.git",
+            "ssh://git@host/x.git",
+            "/Users/me/workshop.git",
+            "file:///tmp/x.git",
+        ] {
+            validate_remote(ok).unwrap();
+        }
+        for bad in [
+            "",
+            "-uhttps://x",
+            "ext::sh -c touch",
+            "relative/path",
+            "a b",
+        ] {
+            assert!(validate_remote(bad).is_err(), "{bad}");
+        }
+        validate_branch("main").unwrap();
+        assert!(validate_branch("-x").is_err());
+        assert!(validate_branch("a..b").is_err());
+    }
+
+    #[test]
+    fn two_workshops_meet_in_one_repository() {
+        let root = tempfile::tempdir().unwrap();
+        let remote = root.path().join("remote.git");
+        assert!(
+            Command::new("git")
+                .args(["init", "-q", "--bare"])
+                .arg(&remote)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let remote = remote.display().to_string();
+        let (a, b) = (root.path().join("a"), root.path().join("b"));
+        std::fs::create_dir_all(a.join(".versions")).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(a.join("tool.sh"), "echo a\n").unwrap();
+        std::fs::write(a.join(".versions/tool@v1.sh"), "echo a\n").unwrap();
+
+        let first = sync(&a, &remote, "main", "A").unwrap();
+        assert!(!first.is_empty());
+        // An empty workshop adopts the repository.
+        sync(&b, &remote, "main", "B").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(b.join("tool.sh")).unwrap(),
+            "echo a\n"
+        );
+        assert!(!b.join(".versions").exists(), "versions stay out of git");
+
+        // Both edit; both changes end up everywhere.
+        std::fs::write(b.join("other.md"), "from b\n").unwrap();
+        sync(&b, &remote, "main", "B").unwrap();
+        std::fs::write(a.join("tool.sh"), "echo a2\n").unwrap();
+        sync(&a, &remote, "main", "A").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(a.join("other.md")).unwrap(),
+            "from b\n"
+        );
+        sync(&b, &remote, "main", "B").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(b.join("tool.sh")).unwrap(),
+            "echo a2\n"
+        );
+    }
+}

@@ -1,0 +1,24 @@
+# iroh relay for your Agonso circle (fallback path when machines can't connect directly).
+# install.sh renders this into /etc/iroh-relay.toml; keys follow iroh-relay 1.5.0.
+
+enable_relay = true
+http_bind_addr = "[::]:80"          # captive-portal checks + ACME HTTP challenge
+enable_quic_addr_discovery = true   # helps hole punching (UDP 7842)
+enable_metrics = true
+metrics_bind_addr = "127.0.0.1:9090"
+
+[tls]
+hostname = ["@RELAY_HOSTNAME@"]
+cert_mode = "LetsEncrypt"
+contact = "@RELAY_CONTACT@"
+cert_dir = "/var/lib/iroh-relay/certs"
+prod_tls = true
+
+[limits]
+accept_conn_limit = 50.0
+accept_conn_burst = 200
+
+# Per-client upload cap: 30 Mb/s, enough for Screen Sharing over the relay.
+[limits.client.rx]
+bytes_per_second = 3750000
+max_burst_bytes = 15000000

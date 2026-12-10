@@ -1,0 +1,8 @@
+# Build outputs
+build/
+dist/
+core/target/
+macos/.build/
+rendezvous/node_modules/
+rendezvous/.wrangler/
+.DS_Store

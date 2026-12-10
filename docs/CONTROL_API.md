@@ -1,0 +1,189 @@
+# Local control API
+
+The daemon listens on `127.0.0.1` (port `control_port`, default 7770, random if
+taken). `control.json` in the Agonso home holds `{port, token, pid, version}`
+and is readable only by the user. Send `Authorization: Bearer <token>` (or
+`?token=` for WebSockets). Errors: HTTP 400 with `{"error": "..."}`.
+
+Types are defined in `core/crates/agonso-core/src/control/types.rs`. Machines
+can be referred to by name, slug, full id, id prefix (≥ 6 chars) or `self`.
+
+| Method | Path | Body → Response |
+|---|---|---|
+| GET | `/v1/status` | → `StatusView` (this machine, circle members with online/connection) |
+| POST | `/v1/circle/pair/host` | → `PairingView` (`showing_code`) — this machine joins a circle |
+| POST | `/v1/circle/pair/guest` | `{code}` → `PairingView` (`connecting`) — this machine adds another |
+| GET | `/v1/circle/pair/{job}` | → `PairingView` (`awaiting_confirmation` / `done` / `failed` / `cancelled`) |
+| DELETE | `/v1/circle/pair/{job}` | cancel |
+| POST | `/v1/circle/pair/{job}/confirm` | `{accept}` → `PairingView` |
+| DELETE | `/v1/circle/members/{machine}` | remove a member (controller only) |
+| PATCH | `/v1/circle/members/{machine}` | `{name}` rename a member (controller only) |
+| POST | `/v1/circle/leave` | forget the circle on this machine |
+| GET | `/v1/services` | → `ServicesView` (local, remote per machine, forwards, proxy port) |
+| POST | `/v1/services` | `ExposeRequest {name, port, protocol?, allow[]}` → `ServiceInfo` |
+| DELETE | `/v1/services/{name}` | stop exposing |
+| GET | `/v1/services/candidates` | → `[ServiceInfo]` suggestions (Docker, model servers) |
+| POST | `/v1/forwards` | `{machine, service, local_port?}` → `ForwardView` |
+| DELETE | `/v1/forwards/{port}` | stop a forward |
+| GET | `/v1/projects` | → `ProjectsView` (shared here, shared by others, mounts, `mounts_supported`) |
+| POST | `/v1/projects/share` | `ShareProjectRequest {path, name?, allow[], read_only}` → `ProjectInfo` |
+| POST | `/v1/projects/unshare` | `{name}` → `{removed}` |
+| POST | `/v1/projects/mount` | `{machine, project}` → `MountView {machine, project, path, read_only}` (macOS) |
+| POST | `/v1/projects/unmount` | `{machine, project}` → `{removed}` |
+| POST | `/v1/projects/move` | `MoveRequest {machine?, session? \| path?, to, adapter?, prompt?, mount?}` → `MoveView` — can take minutes |
+| GET | `/v1/integrations` | → `[IntegrationView {id, name, detected, enabled, state, reason?, config_path, instructions_file?}]` |
+| POST | `/v1/integrations` | `{id?, connect}` — connect/disconnect one agent (`id`) or all (no id / `all`). `{"id":"vscode-extension","connect":true}` installs the VS Code extension now whatever `vscode_extension_auto` says; `connect:false` uninstalls it and sets `vscode_extension_auto` to `false` |
+| POST | `/v1/vscode/open` | `{machine, path}` → `{url, local_port?, machine, path}` — VS Code on that machine (web), forwarded here; can take a minute the first time |
+| GET | `/v1/models` | → `ModelsView` (gateway URL, local servers, all routes) |
+| POST | `/v1/models/share` | `{server, allow[]}` → `ServiceInfo` |
+| DELETE | `/v1/models/share/{server}` | stop sharing |
+| GET | `/v1/desktop` | → `DesktopShareView` |
+| POST / DELETE | `/v1/desktop/share` | `{allow[]}` → `DesktopShareView` |
+| POST | `/v1/desktop/open` | `{machine}` → `DesktopOpened` (opens Screen Sharing) |
+| GET / PATCH | `/v1/machines/{machine}/config` | another member's settings (controller only); body `ConfigPatch` |
+| PATCH | `/v1/circle/config` | `ConfigPatch` on every machine → `[MachineConfigResult]` (controller only) |
+| GET | `/v1/ssh` | → `SshView` (Remote Login, sharing, reachable hosts, authorized machines) |
+| POST | `/v1/ssh/share` | `{on}` → `SshView` (share SSH automatically, or stop) |
+| GET (WebSocket) | `/v1/tunnel/{machine}/{service}` | raw bytes to a service as binary frames (`agonso pipe`) |
+| GET | `/v1/workshop` | → `WorkshopView` (entries with trust/approval, blocked files) |
+| POST | `/v1/workshop/approve` | `{path}` → `WorkshopView` |
+| POST | `/v1/workshop/sync` | scan + sync now → `WorkshopView` |
+| GET | `/v1/workshop/history?path=` | → `[HistoryEntry {id, saved_at, label, size}]` |
+| POST | `/v1/workshop/restore` | `{path, id}` — put an earlier version back (syncs as a new version) |
+| POST | `/v1/workshop/git` | `{remote?, branch?}` → `WorkshopView` — store the workshop in a git repository too (sync runs right away); no `remote` disconnects. `WorkshopView.git` = `{remote, branch, synced_at?, commit?, error?}`, `auto_approve`; entries have `versions[] {version, author, updated, file, current}` |
+| POST | `/v1/workshop/link` | `{project_dir?, global}` → `{files[], mcp_hint}` — add workshop instructions to CLAUDE.md / AGENTS.md |
+| GET | `/v1/doctor` | → `DoctorReport {checks: [{name, status: ok|warn|fail, detail}]}` |
+| GET | `/v1/console` | → `ConsoleView {machines[] {machine, accepts_remote_agents, shows_outside, agents[]}, sessions[]}` — every agent session on every machine, Agonso's own and the ones started outside it, waiting ones first. Session: `{target ("<slug>/<id>"), machine, id, origin (agonso/outside), agent, agent_name, source, cwd, title, state (waiting/working/idle/exited/closed), question?, updated_at?, controllable}` |
+| GET | `/v1/context` | → `{text}`: what agents are told about the circle right now (machines, sessions, services, models); Claude Code's `SessionStart` hook prints it (`agonso context --hook`) |
+| GET | `/v1/credentials` | → `CredentialsView {keychain_service, credentials[] {name, agents[], stored}}` — credentials for agents in containers (names only) |
+| POST | `/v1/credentials` | `SetCredentialRequest {name, value, agents?}` → `CredentialsView` — the value goes to this Mac's Keychain, never to config or other machines |
+| DELETE | `/v1/credentials/{name}` | → `CredentialsView` |
+| GET | `/v1/agents` | → `AgentsView` (per machine: adapters, runtimes, sessions) |
+| POST | `/v1/agents` | `StartAgentRequest {machine?, adapter, runtime?, cwd?, args[], cols?, rows?}` → `StartedAgent` |
+| POST | `/v1/agents/{machine}/{id}/input` | `{text, enter}` |
+| POST | `/v1/agents/{machine}/{id}/stop` | |
+| GET | `/v1/agents/{machine}/{id}/peek?bytes=` | → `SessionPeek {text, exited}` (recent output, escape codes removed) |
+| GET (WS) | `/v1/agents/{machine}/{id}/attach?cols&rows` | attach frames (see below) |
+| GET | `/v1/external` | → `ExternalView {enabled, machines[] {machine, sessions[]}}` — Claude Code / Codex sessions started outside Agonso, here and on machines showing theirs to us. Session: `{id, agent, agent_name, source, source_name, cwd, title, state (working/ready/closed), open, started_at?, updated_at, last_message?, pid?}` |
+| GET | `/v1/external/{machine}/{id}?agent=&limit=` | → `ExternalTranscript {session, messages[] {role (user/assistant/tool/event), text, at?}, truncated}` |
+| POST | `/v1/external/resume` | `ExternalResumeRequest {machine?, id, agent?, fork?, cols?, rows?}` → `StartedAgent` — continue it in an Agonso session on its machine (`fork` default: while the original is still open) |
+| GET | `/v1/update` | → `UpdateView` (also embedded in `/v1/status` as `update`) |
+| POST | `/v1/update/check` | fetch the signed feed now → `UpdateView` (feed timeout 10 s) |
+| POST | `/v1/update/install` | download + install in the background → `UpdateView` (poll `state`) |
+| POST | `/v1/update/restart` | `{force}` — restart into the installed version; refuses while sessions run unless `force` |
+| GET / PATCH | `/v1/config` | `ConfigPatch {machine_name?, allow_remote_agents?, rendezvous_url?, remote_approvers?, auto_update?, update_channel?, auto_forward_session_ports?, auto_expose_docker?, auto_mount_projects?, auto_share_screen?, auto_share_session_folders?, auto_share_ssh?, ssh_client_config?, auto_share_models?, keep_awake?, workshop_auto_approve?, external_sessions?, share_external_with_controller?, share_external_with_circle?, session_mcp?, integrate_agents?, integrations_disabled?, vscode_extension_auto?, other?}` (status also reports `kept_awake` and `vscode_extension_auto`) |
+| GET | `/v1/usage` | → `UsageView` — relay usage this month and the circle's plan (see [Relay usage and plans](#relay-usage-and-plans)) |
+| POST | `/v1/usage/refresh` | report to the Worker now → `UsageView` (a failed report is in `error`, still HTTP 200) |
+| POST | `/v1/license/appstore` | `{signed_transaction}` → `UsageView`; errors: `422` (the Worker refused the transaction), `400` (empty, not in a circle), `502` (Worker failed or unreachable), all `{"error"}` |
+| POST | `/v1/shutdown` | stop the daemon |
+
+## Attach frames (WebSocket binary messages)
+
+First byte is the kind:
+
+- server → client: `0x01` + output bytes; `0x02` + exit code as ASCII (may be empty)
+- client → server: `0x01` + input bytes; `0x02` + cols `u16` BE + rows `u16` BE; `0x03` detach
+
+On attach the server first sends the session's scrollback.
+
+## Updates
+
+`UpdateView`:
+
+```json
+{
+  "current_version": "0.3.0", "channel": "stable", "enabled": true, "auto_update": true,
+  "feed_url": "https://updates.example.com/stable.json", "download_page": "https://example.com/download",
+  "install": {"kind": "app", "path": "/Applications/Agonso.app", "can_install": true, "reason": null},
+  "state": {"state": "downloading", "received": 1048576, "total": 11000000},
+  "latest": {"version": "0.3.1", "released_at": 1764000000, "notes": "...", "notes_url": null},
+  "last_checked": 1764000000, "restart_pending": false, "running_sessions": 0
+}
+```
+
+- `install.kind`: `app` (bundle swap), `binary` (standalone CLI), `homebrew` (left to `brew upgrade`), `unsupported` (dev builds, phones).
+- `state.state`: `idle`, `checking`, `up_to_date`, `available`, `downloading {received, total}`, `installing`, `installed {version}`, `failed {error}`.
+- `restart_pending`: a newer version is on disk (installed by us, or the app/binary was replaced by hand); the daemon restarts into it once `running_sessions` is 0.
+- While restarting, the daemon writes `<AGONSO_HOME>/restart.marker` (unix seconds); the new daemon removes it once its control API is up. Clients seeing a marker younger than 30 s wait instead of starting another daemon.
+
+
+## Projects, mounts and moving work
+
+- `ProjectInfo.visibility` is `{"type":"circle"}` or `{"type":"machines","ids":[...]}`;
+  an entry visible to no machine is only a record of work that moved away
+  (`moved_to`). Copies created by a move carry `origin`.
+- `MoveRequest`: `machine` is where the work is now (default: this machine);
+  give `session` (its folder moves with it) or `path` (a folder or a shared
+  project's name, plus `adapter` to start an agent on the target). Moving a
+  copy back to the machine in its `origin` mirrors it into the original folder.
+  `MoveView.result` has the target `path`, `project` name there, `files`,
+  `bytes`, the new `session` and `resumed` (conversation resumed vs. started
+  fresh); `mount` is set when the moved project was mounted on this machine.
+- Sessions report `ports` (TCP ports their processes listen on). Forwards
+  created for remote sessions' dev servers have `auto: true`; their services
+  have provider `session` and names `port-<n>`; automatically exposed Docker
+  containers have provider `docker-auto`.
+
+## Relay usage and plans
+
+Contract with the Worker: [USAGE_AND_LICENSES.md](USAGE_AND_LICENSES.md).
+The daemon meters the bytes it sends and receives over Agonso's relay and over
+direct paths (iroh's endpoint-wide socket counters), keeps monthly totals (UTC)
+in `<AGONSO_HOME>/usage.json`, and reports them to `{rendezvous_url}/v1/usage/report`
+every 10 minutes, at start, on `/v1/usage/refresh` and at shutdown. With
+another relay (`relay_url`) or `disable_relay`, relay traffic is not metered.
+
+`UsageView` (`GET /v1/usage`, `POST /v1/usage/refresh`, `POST /v1/license/appstore`):
+
+```json
+{
+  "circle": "3f0c…(32 hex)",
+  "status": {
+    "circle": "3f0c…", "month": "2026-12",
+    "plan": {"id": "tier1", "name": "Tier 1", "limit_bytes": 100000000000, "expires_at": 1799500000,
+             "source": "appstore", "product_id": "pl.zyglarski.agonso.tier1.monthly", "will_renew": true},
+    "used_bytes": 81234567890, "limit_bytes": 100000000000, "ratio": 0.8123,
+    "state": "warning", "policy": "throttle", "throttle_bps": null, "warning_ratio": 0.8,
+    "reset_at": 1798761600,
+    "machines": [{"machine": "a1b2…", "name": "Mac Studio", "platform": "macos", "relay_tx": 81000000000, "last_seen": 1796907528}]
+  },
+  "this_machine": {"relay_tx": 1, "relay_rx": 2, "direct_tx": 3, "direct_rx": 4, "month": "2026-12"},
+  "throttled": false,
+  "updated_at": 1796907528,
+  "error": null,
+  "notice": {"key": "2026-12:warning", "threshold": "warning", "month": "2026-12",
+             "used_bytes": 81234567890, "limit_bytes": 100000000000, "ratio": 0.8123, "at": 1796907528}
+}
+```
+
+- `circle`: the circle id (null when not in a circle), available before any
+  report succeeded; the iPhone app uses it as the App Store `appAccountToken`
+  (formatted `8-4-4-4-12`).
+- `status`: the Worker's last circle status, passed through (fields the
+  daemon does not know are kept); null before the first successful report and
+  after the month changed until the next one.
+- `throttled`: this daemon limits what it sends over relayed connections to
+  `status.throttle_bps` (state `over` with a throttling policy). Direct
+  connections are never limited.
+- `error`: the last report's error (null after a success); `updated_at`: the
+  last successful report.
+- `notice`: the latest threshold (`warning` at `warning_ratio`, `over` at
+  100 %) the circle crossed this month, announced once per threshold per month
+  (recorded in `usage.json`). Apps notify when `key` differs from the last one
+  they showed, and show a banner while it is set. Null until one is crossed
+  and after the month changes.
+
+## Settings: `vscode_extension_auto`
+
+`GET /v1/config` and `/v1/status` include `"vscode_extension_auto": null | true | false`
+for the Agonso extension for VS Code (integration `vscode-extension`):
+
+- `null`: not decided yet; the extension is not installed automatically and
+  the Mac app asks the user (when `/v1/integrations` reports it `detected`).
+- `true`: installed right away and kept updated (every hourly integrations
+  sync and after updates, while `integrate_agents` is on).
+- `false`: never installed automatically; `POST /v1/integrations
+  {"id":"vscode-extension","connect":true}` still installs it by hand.
+
+Change it with `PATCH /v1/config {"vscode_extension_auto": true|false}`; back
+to `null` with `{"other": {"vscode_extension_auto": null}}`.

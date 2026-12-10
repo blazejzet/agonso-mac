@@ -1,0 +1,424 @@
+# Architecture
+
+Agonso links a person's Macs into a **circle**. Every machine runs one daemon
+(`agonso daemon`); user interfaces (the CLI, the menu bar app, MCP for agents)
+are thin clients of the daemon's local control API.
+
+```
+ ┌───────────── Mac A (controller) ─────────────┐         ┌──────────── Mac B ────────────┐
+ │ Agonso.app   agonso CLI   agent ─ agonso mcp │         │ Agonso.app   agonso CLI  ...  │
+ │      └────────────┬──────────────┘           │         │      └──────┬──────┘          │
+ │          control API 127.0.0.1:7770          │         │      control API              │
+ │  ┌────────────── agonso daemon ────────────┐ │  iroh   │  ┌──── agonso daemon ───────┐ │
+ │  │ circle · workshop · services · models · │◀┼─QUIC───▶┼─▶│  (same subsystems)       │ │
+ │  │ agents (PTYs) · proxy :7780 · gw :7781  │ │ by key  │  └──────────────────────────┘ │
+ │  └─────────────────────────────────────────┘ │         └───────────────────────────────┘
+ └──────────────────────────────────────────────┘
+                 │ pairing only (once per machine)
+                 ▼
+     your rendezvous (Cloudflare Worker): a dumb PAKE mailbox
+```
+
+## Crates and modules
+
+`core/crates/agonso-core` is the library; `core/crates/agonso-cli` builds the
+`agonso` binary (CLI + daemon). The macOS app lives in `macos/`.
+
+| Module | Responsibility | Extension point |
+|---|---|---|
+| `config` | Home dir layout (`~/Library/Application Support/Agonso`, `AGONSO_HOME`), `config.json`, `control.json` | — |
+| `identity` | One ed25519 key per machine = iroh endpoint id; domain-separated signatures | — |
+| `circle` | Signed, hash-chained membership log; only the controller can append | `Op` variants |
+| `pairing` | Code format, SPAKE2 + ChaCha20-Poly1305 channel, rendezvous client, host/guest flows | — |
+| `net` | iroh endpoint, connection cache, peer wire protocol (`Request`/`Response`, framing) | new `Request` kinds |
+| `services` | Exposed services registry, tunnels, local forwards, by-name HTTP proxy, Docker discovery | `ServiceProvider` |
+| `models` | Model server detection, OpenAI-compatible gateway routing by `model` | `ModelProvider`, `ModelDirectory` |
+| `projects` | Shared folders, the peer file protocol, NFS mounts (macOS), moving work between machines | `mount::FsTransport` |
+| `workshop` | Signed per-file versions, sync planning, history, approvals, secret scanning | `SecretScanner` |
+| `agents` | Agent adapters, runtimes (native PTY / container), sessions, attach protocol, conversation stores | `AgentAdapter`, `AgentRuntime`, `ConversationStore` |
+| `control` | Local HTTP + WebSocket API (axum), typed client, JSON types | — |
+| `mcp` | MCP stdio server for agents (client of the control API) | tools list |
+| `integrations` | Registering Agonso (MCP + instructions, VS Code extension) with installed agents | `Integration` |
+| `launcher` | Starting `agonso daemon` detached and as its own responsible process (macOS) | — |
+| `updates` | Signed update feed, download + verification, in-place install (app bundle / binary), restart | `InstallTarget` variants |
+| `daemon` | Wires everything: peer server, gossip, scanners, gateway, pairing jobs, update loop | — |
+
+`core/crates/agonso-release` is maintainer tooling (release key, signed feed); it never ships.
+
+## Identity and trust
+
+- Each machine has a long-term ed25519 key (`machine.key`, 0600). Its public key
+  is the iroh endpoint id, so transport authentication and signatures share one identity.
+- The **circle log** starts with a `Genesis` entry naming the controller. Every
+  later entry (`AddMember`, `RemoveMember`, `RenameMember`) is signed by the
+  controller and chained by hash. Every machine verifies the full chain.
+- The peer server **accepts connections only from current members**, and
+  re-checks membership on every stream.
+- Logs replicate by gossip: a peer reporting a longer log is asked for it, and
+  we adopt it only if it is a valid extension of ours from the same genesis.
+
+## Pairing
+
+See `rendezvous/PROTOCOL.md`. In short: the new machine claims a
+nameplate and shows `4821-amber-tiger`; the controller types it; both run
+SPAKE2 through the rendezvous mailbox; over the resulting encrypted channel they
+exchange iroh addresses plus signatures over the session transcript; the
+controller appends `AddMember` and sends the signed log. The rendezvous allows
+one guess per code and forgets everything after 10 minutes.
+
+## Peer protocol
+
+One QUIC connection per peer pair (ALPN `agonso/peer/1`), one bidirectional
+stream per operation. First frame: JSON `Request` (`u32` length prefix);
+response: JSON `Response`. Some requests then continue as raw bytes (`Tcp`,
+`WorkshopFile`) or as attach frames (`AgentAttach`).
+
+| Request | Purpose |
+|---|---|
+| `Status` | Presence + what the peer offers *to the requester* (services, agents, sessions, workshop digest, log head) |
+| `Log` | Full circle log, for replication |
+| `Tcp {service}` | Tunnel to an exposed service (visibility enforced by the owner) |
+| `WorkshopManifest`, `WorkshopFile` | Workshop sync |
+| `AgentStart/Stop/Input/Attach` | Agent sessions (refused unless the owner enabled remote agents) |
+| `Fs {project, op}` | One file operation on a shared project (raw bytes follow writes and read replies) |
+| `HandoffStart`, `HandoffReceive` | Moving work: ask the owner to move a project; the project archive itself |
+| `Changed` | "Poll me now" (sent when a session's ports change) |
+
+Gossip polls each member every few seconds with `Status`; when the workshop
+digest differs it pulls the manifest and the files it lacks.
+
+## Services and names
+
+- A service is a local TCP port the user explicitly exposed, to the whole circle
+  or chosen machines. Docker containers and model servers are only *suggested*.
+- `web.studio` = service `web` on machine `studio` (machine slug from its name);
+  Compose containers become `web.shop.studio` (service `web` of project `shop`).
+- Reach services by name in a browser: `http://web.studio.localhost:7780/`
+  (all `*.localhost` names resolve to 127.0.0.1; the proxy routes by `Host`),
+  or as a local port: `agonso forward web.studio --port 3000`.
+
+## Models
+
+Each daemon detects running OpenAI-compatible servers (LM Studio :1234,
+Ollama :11434, MLX :8080, plus `model_servers` from config, e.g. DeepFellow).
+Sharing one makes it an `openai` service. The gateway at
+`http://127.0.0.1:7781/v1` lists every reachable model as `id` and
+`<machine>/<id>` and routes requests by the `model` field, streaming responses
+through. Version 1 never launches models.
+
+## Workshop
+
+A plain folder (`~/Agonso/Workshop`) synced across the circle:
+
+- Each file version is signed by its author, versioned per file; highest
+  `(version, author)` wins; deletions are signed tombstones.
+- Every version is kept and synced: `Manifest.versions` lists the signed
+  entries of the versions a machine keeps (sent as a list per path), peers
+  fetch the ones they lack (`SyncAction::FetchVersion`, served by hash), and
+  version N of `tools/run.sh` is `.versions/tools/run@vN.sh` in the workshop
+  (hidden, so never indexed as a file of its own). A new version therefore
+  never takes the previous ones away; deleting a file keeps its versions.
+  Files indexed before this existed are copied in on start when they still
+  match their hash.
+- Replaced/deleted content is also kept in `workshop-history/` (restore).
+- Files are scanned for secrets before being advertised and again on arrival;
+  hits stay local ("kept local" list).
+- Executables authored elsewhere arrive without the executable bit until the
+  user approves that exact content hash, or right away with
+  `workshop_auto_approve` (still members only, still secret-scanned; what it
+  approved stays approved when it is turned off). Kept versions get the
+  executable bit on the same terms.
+- Optional external storage (`workshop::git`): with `workshop_git_remote`
+  the workshop folder is also a git work tree; every `workshop_git_secs` the
+  machine commits, merges the remote branch (`-X ours`, unrelated histories
+  allowed; an empty workshop adopts the repository) and pushes, with the
+  user's own credentials and no prompts (`GIT_TERMINAL_PROMPT=0`, ssh
+  `BatchMode`, `protocol.ext.allow=never`). `.versions/` is excluded. Edits
+  made in the repository land in the folder and sync like local edits.
+- Agents reach it as a folder, through `agonso workshop instructions` (snippet
+  for `CLAUDE.md` / `AGENTS.md`), and through the MCP server.
+
+## Agents
+
+- **Adapter** = which CLI (`claude-code` → `claude`, `codex`, `opencode`,
+  `antigravity` → `agy`, `stewart` → `stewart chat` for DF Stewart, whose
+  daemon runs under launchd; program paths overridable in config).
+- **Runtime** = where it runs: `native` (default — directly on the Mac in the
+  user's login shell, with their tools and credentials) or `container`
+  (Docker-compatible engine, only the working directory mounted, CLI installed on first run).
+- Sessions are PTYs owned by the daemon with 512 KiB of scrollback; any number
+  of local or remote viewers can attach. Starting/attaching from another machine
+  requires the owner to enable `allow_remote_agents`.
+
+## Projects
+
+A project is a folder on one machine. Sharing it (`agonso project share`,
+visibility like services) lets other machines use the `Fs` file protocol on
+it; the owner confines every operation to the folder (no `..`, parents
+resolved and checked, files opened with `O_NOFOLLOW`; symlinks are served as
+symlinks and resolved by the client's kernel).
+
+**Mounting (macOS).** Each mount is an NFSv3 server on `127.0.0.1:<random>`
+inside the daemon (`nfsserve`) whose file system forwards operations to the
+owner; `mount_nfs` mounts it as the user under `~/Agonso/Mounts/<machine>/<project>`
+(no kernel extension, no admin rights). Options: `soft` (a vanished peer
+returns errors instead of hanging programs), `locallocks` (flock/fcntl work
+locally), 1 s attribute cache plus a 1–2 s daemon-side cache. Finder metadata
+(`._*`, `.DS_Store`) is kept in memory on the mounting machine and never
+written to the project. Mounts are restored at start; stale ones from a crash
+are force-unmounted first; SIGTERM unmounts cleanly. Like forwards, the local
+NFS port is reachable by other local processes of the same Mac.
+
+**Moving work.** `agonso agent move <session> --to studio` (or `project move`):
+the machine with the work stops the session (Ctrl-C, then kill), finds the
+agent's conversation through the adapter's `ConversationStore` (Claude Code:
+`~/.claude/projects/<folder>/<id>.jsonl` + `<id>/` + `memory/`; Codex:
+`~/.codex/sessions/…/rollout-…-<id>.jsonl`), and streams one archive to the
+target: for a git repository root, `git ls-files -co --exclude-standard` plus
+all of `.git` (history, branches, uncommitted and untracked work; ignored
+dependencies stay behind); otherwise everything except well-known build and
+dependency folders. The target (which must allow remote agents) unpacks into
+a staging folder and *mirrors* it into place — same path relative to home,
+else `~/Agonso/Projects/<name>` — replacing files, deleting what the source
+no longer has, never touching ignored files. It places the conversation where
+its agent looks for it (Claude's folder name re-derived from the new path),
+shares the project with the source and the requesting machine, and starts the
+agent with its resume arguments (`claude --resume <id>`, `codex resume <id>`)
+and a note explaining the move; agents without a store start fresh with the
+old session's last output. The requesting machine then mounts the moved
+project. Moving it back to the machine in its `origin` mirrors into the
+original folder, so dependencies installed on either side survive round trips.
+
+## Automation
+
+The daemon keeps these in sync every 3 s, so ports rarely need manual work:
+
+- **Session ports**: listening sockets of each native session's process tree
+  (`lsof` + `ps`) become `port-<n>` services (HTTP detected by a probe),
+  visible only to the machine that started the session, which is nudged to
+  poll at once. Sessions report them as `ports`.
+- **Auto forwards** (`auto_forward_session_ports`, default on): on that
+  machine they appear at `127.0.0.1:<same port>` (another port if taken) and
+  go away when the dev server stops. They are not saved; manual forwards are.
+- **Docker** (`auto_expose_docker`, default off): published container ports
+  are exposed to the circle while the containers run.
+- **Session folders** (`auto_share_session_folders`, on): a native session
+  started from another machine shares its folder (never a whole home folder)
+  with that machine; the share goes away when the session is gone.
+- **Mounts** (`auto_mount_projects`, on): every project shared with this
+  machine is mounted; automatic mounts go away with the project; a project the
+  user unmounted is remembered (`mounts-excluded.json`) and left alone.
+- **Screen** (`auto_share_screen`, on): while macOS Screen Sharing is on, the
+  `screen` service is exposed to the circle; turning screen sharing off in
+  Agonso turns this off.
+- **Agents** (`session_mcp`, on): native sessions get the Agonso MCP server
+  (`agonso mcp`, the daemon's own binary) for that run only — Claude Code
+  `--mcp-config` (last, it takes several values), Codex `-c mcp_servers.agonso.*`,
+  OpenCode `OPENCODE_CONFIG_CONTENT` — plus instructions on sharing ports,
+  using other machines' services and folders, models and the workshop.
+  Agents may expose/unexpose services, forward ports, share and mount projects.
+
+### Rendered terminals
+
+Every session's output also goes through a VT100 emulator (`agents::screen`,
+the `vt100` crate, 3000 lines of scrollback, resized with the PTY). Peeks
+(`/peek`, the phone's chat, MCP `session_peek`, handoff summaries) and
+attention detection read its text rather than raw output with escape codes
+removed, which would glue a full-screen program's redraws together. Peers ask
+for it with `AgentPeek`; a peek attachment (`AgentAttach` with `tail`) gets the
+rendered text too, so older machines that strip escape codes themselves still
+show it. Input ending in Enter is written in two steps (text, 250 ms, Enter):
+agent CLIs treat text and Enter arriving together as a paste and don't submit.
+
+## Agents outside Agonso
+
+`integrations` registers the `agonso` MCP server (the daemon's own binary,
+`agonso mcp`) in every installed agent's user-level configuration and adds a
+marked "Agonso" block (the MCP instructions) to its global instruction file:
+Claude Code `~/.claude.json` + `~/.claude/CLAUDE.md` (also used by its VS
+Code extension), Codex `~/.codex/config.toml` (marked TOML block) +
+`~/.codex/AGENTS.md` (CLI, VS Code extension, app), OpenCode, Gemini CLI,
+Antigravity, Cursor, Windsurf, VS Code Copilot (`Code/User/mcp.json`),
+Claude Desktop, and the Agonso VS Code extension (bundled `.vsix`, installed
+with `code --install-extension`). The daemon re-checks hourly; a backup of
+each file is kept the first time; entries the user wrote are left alone;
+JSONC files with comments are reported, not rewritten. Development builds
+(in `target/`) never register themselves unless `AGONSO_INTEGRATIONS=1`.
+
+### Sessions started outside Agonso
+
+`agents::external` finds Claude Code and Codex sessions the user started in
+VS Code, Xcode, Cursor, a terminal or the agents' own apps, from what the
+agents write anyway; nothing attaches to their processes:
+
+- Claude Code: `~/.claude/sessions/<pid>.json` lists running processes
+  (conversation id, folder, entrypoint such as `claude-vscode`, `busy` or
+  idle); conversations are `~/.claude/projects/<folder>/<id>.jsonl` (the
+  entrypoint is recorded there too). Xcode runs its own Claude Code with a
+  configuration folder under `~/Library/Developer/Xcode/CodingAssistant`,
+  searched the same way. The `<pid>.*.key` files beside the registry hold
+  secrets and are never read.
+- Codex: `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`, whose first line has
+  the id, folder and originator (`codex_vscode`, `codex-tui`, ...). Codex has
+  no process registry: "working" is an unfinished turn written to in the last
+  10 minutes, "open" a conversation active within 2 hours while Codex runs.
+
+Conversations written within 24 hours are listed (at most 50 per machine,
+summaries cached by file size and time). Sessions of Agonso's own processes
+(descendants of the daemon) are left out, and their ids are remembered in
+`external-own.json` so they stay out after they end. A transcript is the
+last 8 MB of the conversation turned into `user`, `assistant`, `tool` (one
+line per call) and `event` messages; thinking and tool output are left out.
+
+Continuing a session starts an Agonso session in its folder with the agent's
+own resume (`claude --resume <id>`, `codex resume <id>`). While the original
+app still has it open, the default is a copy (`--resume <id> --fork-session`,
+`codex fork <id>`), so two writers never share one conversation; a session in
+the middle of a turn can't be continued. The started session is an ordinary
+Agonso session (viewer, move to another Mac, MCP).
+
+Visibility: `external_sessions` (on) turns the feature on;
+`share_external_with_controller` (on) lets the circle's controller list,
+read and continue them; `share_external_with_circle` (off) does the same for
+every member. Peers ask with `ExternalList` (answered with `shared: false`
+when not allowed), `ExternalTranscript` and `ExternalResume` (which also needs
+`allow_remote_agents`).
+
+## VS Code on another Mac
+
+`agonso code <project>.<machine>` (app: "VS Code" buttons) asks the folder's
+machine (`CodeServer` request, remote agents required) to run VS Code's
+official web server (`code serve-web`, no account) on a free loopback port
+with a random connection token, exposed as the `vscode` service only to the
+asking machines. The asker forwards it and opens
+`http://127.0.0.1:<port>/?tkn=…&folder=…`: files, terminals and builds run on
+the remote Mac at full speed, only the UI travels. The server runs in its own
+process group and is stopped with the daemon (or at the next start).
+The Agonso extension for VS Code (`vscode-extension/`) is a client of the
+control API: a tree of Macs → sessions (attached as VS Code terminals),
+projects, services; start/move sessions; open projects remotely or mounted.
+
+## Settings across the circle
+
+The controller reads and changes any member's configuration with the peer
+requests `GetConfig` / `PatchConfig` (members answer only the controller
+recorded in the circle log; no confirmation on the member). Control API:
+`GET/PATCH /v1/machines/{machine}/config`, `PATCH /v1/circle/config` (every
+member, this one included; per-machine results). Besides the typed fields,
+`ConfigPatch.other` sets any `config.json` key, validated by deserializing the
+merged configuration (`machine_name` and `control_port` are protected; ports
+and the relay take effect after a restart).
+
+Model servers running on a machine are shared automatically
+(`auto_share_models`, provider `models-auto`); unsharing one records it in
+`models_not_shared`, sharing it by hand removes it again.
+
+## Staying awake
+
+A Mac that sleeps drops out of the circle: macOS wakes it for maintenance or
+an incoming packet, it reconnects, and it sleeps again a minute later (peer
+traffic is not user activity, and iroh's UDP port is no Bonjour service the
+sleep proxy would wake it for). With `keep_awake` (default on) the automation
+loop holds a `PreventUserIdleSystemSleep` power assertion (`power` module,
+IOKit; what `caffeinate -i` does) while the Mac is on AC power and its circle
+has other members: no idle system sleep, the display still sleeps, lid close
+and Sleep still work. `StatusView.kept_awake` tells whether it is held;
+`agonso doctor` shows it as "Sleep".
+
+## SSH
+
+`ssh` module + `daemon::ssh_ext`. Every machine has an Agonso client key
+(`~/.ssh/agonso_ed25519`) and reports its public half, its user and its
+SSH host keys in `PeerStatus.ssh` (members only). With `auto_share_ssh` and
+macOS Remote Login on, the SSH server is the `ssh` service (circle-wide); the
+automation loop keeps a marked block in `~/.ssh/authorized_keys` with the client
+keys of the machines the service is visible to, each restricted with
+`from="127.0.0.1,::1"` (tunnel connections arrive from the local daemon, so
+the keys are useless elsewhere). With `ssh_client_config`, machines sharing
+SSH get `Host <slug>.agonso` entries in `~/.ssh/agonso/config` (user, key,
+`ProxyCommand agonso pipe <machine> ssh`, `HostKeyAlias` +
+`~/.ssh/agonso/known_hosts` from the exchanged host keys, so
+`StrictHostKeyChecking yes` without a first-use question), included from a
+marked block at the top of `~/.ssh/config`. Peers' details are cached in
+`ssh-peers.json` so offline machines keep their entries; machines leaving the
+circle lose them. `agonso pipe` bridges stdin/stdout over
+`GET /v1/tunnel/{machine}/{service}` (WebSocket, binary frames). Development
+builds leave `~/.ssh` alone unless `AGONSO_INTEGRATIONS=1`.
+
+## Desktops
+
+`agonso desktop share` exposes macOS Screen Sharing (VNC :5900) as the `screen`
+service (Screen Sharing must be turned on in System Settings).
+`agonso desktop open studio` forwards it and opens `vnc://127.0.0.1:<port>`.
+
+## Operations
+
+- `agonso doctor` / `GET /v1/doctor`: rendezvous reachability, home relay,
+  direct addresses, per-peer connection kind and latency, workshop state,
+  agent CLIs, model servers, Screen Sharing.
+- Names are recorded in the circle log; a member renaming itself asks the
+  controller (`RenameSelf`) to append the change.
+- Hardening: the by-name proxy accepts only `*.localhost` / `*.agonso` hosts
+  and the model gateway only loopback hosts, so DNS-rebinding web pages can't
+  reach circle services through the browser.
+- Starting the daemon (`launcher`): the CLI, the app and a daemon restarting
+  into an update all start it with `posix_spawn`, in its own process group and
+  with macOS "responsibility" disclaimed. macOS attributes privacy decisions to
+  a program's responsible process, so otherwise the daemon would be judged as
+  Terminal, Agonso.app or the previous daemon depending on who started it, and
+  its Local Network access (needed for direct LAN connections; without it
+  connections fail with "No route to host" and fall back to the relay) would
+  come and go. Disclaimed, it is always judged as the signed `agonso` binary,
+  whose embedded Info.plist carries `NSLocalNetworkUsageDescription`, so one
+  "Allow" lasts. A daemon that finds itself attributed to another process
+  (started by an older version) restarts itself once that way. `agonso doctor`
+  tests access by connecting to a neighbor from the ARP table (the router is
+  always allowed).
+- One daemon per home (`daemon.lock`, flock): only a successor started by an
+  update restart (`AGONSO_SUCCESSOR`) waits long (120 s) for the old daemon to
+  release the lock; any other daemon gives up after 10 s and exits (under
+  launchd it keeps waiting, since launchd would restart it). Clients don't
+  start a daemon while the lock is held or a restart marker is fresh; they
+  wait for the control API instead.
+- App relaunch watchdog (`updates::app_watchdog`): the app announces in
+  `daemon.log` that it quits to relaunch into an updated bundle. If an app
+  process started before that line still runs 30 s later (apps up to 0.5.5
+  could deadlock in `terminate`), the daemon kills it and opens the bundle.
+- Daemons started by launchd or the app resolve the user's login shell via the
+  directory service and look for `docker` in the usual install locations.
+
+## Updates
+
+The daemon updates the installation it runs from, so the app, a standalone CLI
+on a headless Mac and every circle member behave the same:
+
+1. Every hour by the wall clock (first check a minute after start), and as soon as a peer reports a newer version, it fetches
+   `https://updates.example.com/<channel>.json`: a `SignedManifest` whose payload
+   is signed (ed25519, context `agonso/update-manifest/1`) by a release key
+   compiled into the binary (`updates::manifest::TRUSTED_KEYS`). The website and
+   download host are not trusted.
+2. The artifact for this install kind (`macos-app` zip or `macos-cli` tarball)
+   is downloaded and must match the manifest's size and SHA-256.
+3. The new app/binary must pass `codesign --verify --deep --strict`, report the
+   expected version and bundle id, and — when the installed copy has a
+   developer team — be signed by the same team. The swap is two renames in the
+   same folder (rolled back if the second fails).
+4. The daemon restarts once no agent session runs on this Mac: under launchd
+   it exits with 75 and `KeepAlive` restarts it; otherwise it starts the new
+   binary (see `launcher`), which waits for the old process to exit. The app compares its
+   running version with the bundle on disk and relaunches itself.
+
+Releases are published with `scripts/release.sh` + `scripts/publish-release.sh`
+(artifacts on agonso.com under `/releases/<version>/`, stable links
+`/download/mac` and `/download/cli`). Phones never self-update (App Store).
+
+## Security principles → mechanisms
+
+| Principle | Mechanism |
+|---|---|
+| Trust comes from the pairing code | PAKE pairing; membership only via controller-signed log; non-members refused at connect |
+| Nothing shared by default | Services/models/screen/projects shared explicitly with visibility; remote agents off by default; session ports go only to the machine that started the session (which can already drive it); a moved project is shared only with the two machines involved |
+| Agents get narrower rights than machines | MCP can read/write the workshop and run only trusted scripts; on the user's behalf it can share/forward services and share/mount projects (and is told to report what it shared), but cannot change membership, approve scripts, allow remote agents or move work; model access is not shell access |
+| Scripts from other machines need approval | Exec bit withheld until the content hash is approved; MCP `workshop_run` refuses untrusted files |
+| The workshop carries no secrets | Secret scanner on scan, on receive, and on MCP writes |
+| Security is never paid | No feature flags on any of the above |

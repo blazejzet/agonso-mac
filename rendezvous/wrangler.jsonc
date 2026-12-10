@@ -1,0 +1,14 @@
+{
+  // Agonso rendezvous (pairing mailbox) for the public edition.
+  // Set your own domain below (or remove "routes" to use <name>.<account>.workers.dev).
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "agonso-rendezvous",
+  "main": "src/index.ts",
+  "compatibility_date": "2025-09-01",
+  // "routes": [{ "pattern": "rendezvous.example.com", "custom_domain": true }],
+  "durable_objects": {
+    "bindings": [{ "name": "MAILBOX", "class_name": "Mailbox" }]
+  },
+  // SQLite-backed Durable Objects are available on the Workers free plan.
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Mailbox"] }]
+}

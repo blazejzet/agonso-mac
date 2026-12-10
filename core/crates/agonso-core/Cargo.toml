@@ -1,0 +1,50 @@
+[package]
+name = "agonso-core"
+description = "Agonso core: circle membership, pairing, tunnels, workshop sync and agent sessions"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+base64.workspace = true
+bytes.workspace = true
+chacha20poly1305.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+hkdf.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+iroh.workspace = true
+libc.workspace = true
+portable-pty.workspace = true
+rand.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tar.workspace = true
+flate2.workspace = true
+spake2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tracing.workspace = true
+url.workspace = true
+walkdir.workspace = true
+vt100.workspace = true
+webpki-roots.workspace = true
+
+# Local NFS server behind mounted remote projects (macOS only).
+[target.'cfg(target_os = "macos")'.dependencies]
+nfsserve.workspace = true
+security-framework.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

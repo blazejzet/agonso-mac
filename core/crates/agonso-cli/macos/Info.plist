@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>com.simplito.agonso.cli</string>
+    <key>CFBundleName</key>
+    <string>agonso</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Agonso connects directly to your other Macs on this network, which is much faster and steadier than going through the internet.</string>
+</dict>
+</plist>
