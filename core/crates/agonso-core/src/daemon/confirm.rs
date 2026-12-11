@@ -22,6 +22,7 @@ use super::Daemon;
 use crate::net::sanitize::{clean_line, clean_text};
 
 /// How long a dialog waits for an answer. Clients wait a little longer.
+#[cfg(target_os = "macos")]
 const DIALOG_SECS: u64 = 90;
 /// After a "no", further questions are refused for this long, so a process
 /// can't keep asking until someone clicks the wrong button.
