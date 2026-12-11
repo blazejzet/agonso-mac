@@ -77,6 +77,31 @@ can be referred to by name, slug, full id, id prefix (≥ 6 chars) or `self`.
 | POST | `/v1/license/appstore` | `{signed_transaction}` → `UsageView`; errors: `422` (the Worker refused the transaction), `400` (empty, not in a circle), `502` (Worker failed or unreachable), all `{"error"}` |
 | POST | `/v1/shutdown` | stop the daemon |
 
+## Confirmation on screen
+
+The token is readable by every program of the user, AI agents with a shell
+included. A few requests decide who controls this machine or what may run on
+it, so the daemon first asks the person at the Mac, in its own dialog, and
+answers only after Allow (it waits up to 90 seconds, so use a request timeout
+of about two minutes; a refusal or no answer is an error):
+
+- `POST /v1/circle/pair/host` (joining a circle) and
+  `POST /v1/circle/pair/{job}/confirm` with `accept: true` (adding a machine);
+- `POST /v1/workshop/approve` and `POST /v1/approvals`;
+- `POST /v1/workshop/git` with a new repository;
+- `PATCH` of `/v1/config`, `/v1/machines/{machine}/config` or
+  `/v1/circle/config` when it turns on `allow_remote_agents` or
+  `workshop_auto_approve`, adds `remote_approvers`, or changes
+  `agent_programs` or `workshop_git_remote`.
+
+After a refusal further questions are declined for 30 seconds. On a Mac
+nobody sits at, set `"confirm_on_screen": false` in `config.json` by hand; no
+request can change that setting.
+
+`POST /v1/projects/share` refuses folders that are not projects: the home
+folder and what is above it, its hidden folders and `Library`, system folders
+and Agonso's own. `POST /v1/services` refuses Agonso's own ports.
+
 ## Attach frames (WebSocket binary messages)
 
 First byte is the kind:

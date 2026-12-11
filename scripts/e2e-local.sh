@@ -69,7 +69,7 @@ EOF
   # Each machine gets its own home folder (projects, agent conversations,
   # agent configs the daemon connects to Agonso).
   mkdir -p "$1/home/.claude" "$1/home/.codex"
-  HOME="$1/home" AGONSO_HOME="$1" AGONSO_INTEGRATIONS=1 AGONSO_SSH_HOST_KEYS="$WORK/sshd" "$BIN" daemon >"$1/daemon.log" 2>&1 &
+  HOME="$1/home" AGONSO_HOME="$1" AGONSO_TEST_CONFIRM=allow AGONSO_INTEGRATIONS=1 AGONSO_SSH_HOST_KEYS="$WORK/sshd" "$BIN" daemon >"$1/daemon.log" 2>&1 &
   PIDS+=($!)
 }
 

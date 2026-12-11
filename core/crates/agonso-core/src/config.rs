@@ -134,6 +134,10 @@ pub struct Config {
     pub proxy_port: u16,
     /// The shared workshop directory.
     pub workshop_dir: PathBuf,
+    /// Ask on this Mac's screen before joining a circle, adding a machine,
+    /// approving a script or loosening who may run things here. Turn it off
+    /// (by hand, in this file) only on a Mac nobody sits at.
+    pub confirm_on_screen: bool,
     /// Where other machines' projects are mounted (`<machine>/<project>`).
     pub mounts_dir: PathBuf,
     /// Make dev servers that agent sessions start on other machines
@@ -259,6 +263,7 @@ impl Default for Config {
             control_port: 7770,
             proxy_port: 7780,
             workshop_dir: default_workshop_dir(),
+            confirm_on_screen: true,
             mounts_dir: default_agonso_dir().join("Mounts"),
             auto_forward_session_ports: true,
             auto_expose_docker: false,

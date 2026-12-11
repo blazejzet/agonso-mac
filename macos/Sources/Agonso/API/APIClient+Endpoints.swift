@@ -7,7 +7,7 @@ extension APIClient {
     func status() async throws -> DaemonStatus { try await get("/v1/status") }
 
     /// Start joining a circle: the daemon opens a pairing and returns the code to show.
-    func pairHost() async throws -> PairingJob { try await post("/v1/circle/pair/host") }
+    func pairHost() async throws -> PairingJob { try await asking.post("/v1/circle/pair/host") }
 
     /// Start adding another machine with the code it shows.
     func pairGuest(code: String) async throws -> PairingJob {
@@ -23,7 +23,7 @@ extension APIClient {
     }
 
     func confirmPairing(id: String, accept: Bool) async throws -> PairingJob {
-        try await post("/v1/circle/pair/\(id.pathSegmentEncoded)/confirm", body: ConfirmRequest(accept: accept))
+        try await asking.post("/v1/circle/pair/\(id.pathSegmentEncoded)/confirm", body: ConfirmRequest(accept: accept))
     }
 
     /// Remove a member (controller only).
@@ -155,14 +155,14 @@ extension APIClient {
     func workshop() async throws -> WorkshopSnapshot { try await get("/v1/workshop") }
 
     func approveWorkshopFile(_ path: String) async throws -> WorkshopSnapshot {
-        try await post("/v1/workshop/approve", body: ApproveRequest(path: path))
+        try await asking.post("/v1/workshop/approve", body: ApproveRequest(path: path))
     }
 
     func syncWorkshop() async throws -> WorkshopSnapshot { try await post("/v1/workshop/sync") }
 
     /// Connect the workshop to a git repository (`remote` nil disconnects).
     func workshopGit(remote: String?, branch: String?) async throws -> WorkshopSnapshot {
-        try await post("/v1/workshop/git", body: WorkshopGitRequest(remote: remote, branch: branch))
+        try await asking.post("/v1/workshop/git", body: WorkshopGitRequest(remote: remote, branch: branch))
     }
 
     /// Earlier versions of a workshop file, newest first.
@@ -180,7 +180,7 @@ extension APIClient {
 
     /// Approve a file on a machine (this Mac or one that accepts approvals from it).
     func approve(path: String, on machine: MachineID) async throws -> ApprovalsSnapshot {
-        try await post("/v1/approvals", body: ApproveOnRequest(machine: machine, path: path))
+        try await asking.post("/v1/approvals", body: ApproveOnRequest(machine: machine, path: path))
     }
 
     /// Text of a waiting file, for a preview before approving.
@@ -263,7 +263,7 @@ extension APIClient {
     func config() async throws -> DaemonConfig { try await get("/v1/config") }
 
     func patchConfig(_ patch: ConfigPatch) async throws -> DaemonConfig {
-        try await self.patch("/v1/config", body: patch)
+        try await asking.patch("/v1/config", body: patch)
     }
 
     /// Another machine's settings (the circle's controller only).
@@ -272,12 +272,12 @@ extension APIClient {
     }
 
     func patchMachineConfig(_ machine: MachineID, _ patch: ConfigPatch) async throws -> DaemonConfig {
-        try await self.patch("/v1/machines/\(machine)/config", body: patch)
+        try await asking.patch("/v1/machines/\(machine)/config", body: patch)
     }
 
     /// The same change on every machine of the circle (controller only).
     func patchCircleConfig(_ patch: ConfigPatch) async throws -> [MachineConfigResult] {
-        try await self.patch("/v1/circle/config", body: patch)
+        try await asking.patch("/v1/circle/config", body: patch)
     }
 
     /// Ask the daemon to exit.

@@ -226,6 +226,12 @@ async fn license_appstore(
 }
 
 async fn pair_host(State(d): State<AppState>) -> ApiResult<PairingView> {
+    d.confirm_on_screen(
+        "Join a circle with this Mac?",
+        "A code will be shown. The Mac where that code is typed becomes this Mac's controller: \
+         it can change its settings and, once allowed here, run agents on it.",
+    )
+    .await?;
     Ok(Json(d.pair_host().await?))
 }
 
@@ -253,6 +259,18 @@ async fn pair_confirm(
     Path(job): Path<String>,
     Json(body): Json<ConfirmRequest>,
 ) -> ApiResult<PairingView> {
+    if body.accept {
+        let view = d.pairing(&job)?;
+        let PairingState::AwaitingConfirmation { request } = &view.state else {
+            return Err(anyhow::anyhow!("nothing to confirm").into());
+        };
+        d.confirm_on_screen(
+            &format!("Add \"{}\" to your circle?", request.name),
+            "That machine will see this circle's machines, their shared folders, services and \
+             workshop. Add it only if you typed its code yourself, just now.",
+        )
+        .await?;
+    }
     Ok(Json(d.pair_confirm(&job, body.accept).await?))
 }
 
@@ -456,6 +474,15 @@ async fn workshop_approve(
     State(d): State<AppState>,
     Json(body): Json<ApproveRequest>,
 ) -> ApiResult<WorkshopView> {
+    d.confirm_on_screen(
+        "Let a workshop script run on this Mac?",
+        &format!(
+            "\"{}\" was written on another machine. Once approved, agents on this Mac can \
+             run it. Read it first.",
+            body.path
+        ),
+    )
+    .await?;
     d.workshop_approve(&body.path)?;
     Ok(Json(d.workshop_view().await))
 }
@@ -496,6 +523,14 @@ async fn workshop_git(
     State(d): State<AppState>,
     Json(body): Json<crate::control::types::WorkshopGitRequest>,
 ) -> ApiResult<WorkshopView> {
+    let remote = body.remote.as_deref().map(str::trim).unwrap_or_default();
+    if !remote.is_empty() && d.config().workshop_git_remote.as_deref() != Some(remote) {
+        d.confirm_on_screen(
+            "Push the workshop to a git repository?",
+            &format!("Every file of the circle's workshop will be pushed to {remote}."),
+        )
+        .await?;
+    }
     d.workshop_git_set(body).await?;
     Ok(Json(d.workshop_view().await))
 }
@@ -508,6 +543,19 @@ async fn approve_on(
     State(d): State<AppState>,
     Json(body): Json<ApproveOnRequest>,
 ) -> ApiResult<ApprovalsView> {
+    let place = match body.machine.as_deref() {
+        Some(machine) => format!("on \"{machine}\""),
+        None => "on this Mac".to_string(),
+    };
+    d.confirm_on_screen(
+        &format!("Let a workshop script run {place}?"),
+        &format!(
+            "\"{}\" was written on another machine. Once approved, agents there can run it. \
+             Read it first.",
+            body.path
+        ),
+    )
+    .await?;
     d.approve_on(body.machine.as_deref(), &body.path).await?;
     Ok(Json(d.approvals_view().await))
 }
@@ -780,6 +828,7 @@ async fn patch_config(
     State(d): State<AppState>,
     Json(body): Json<ConfigPatch>,
 ) -> ApiResult<crate::config::Config> {
+    confirm_settings(&d, &body, Some(&d.config()), "this Mac").await?;
     Ok(Json(d.patch_config(body)?))
 }
 
@@ -795,6 +844,11 @@ async fn patch_machine_config(
     Path(machine): Path<String>,
     Json(body): Json<ConfigPatch>,
 ) -> ApiResult<crate::config::Config> {
+    if d.resolve_machine(&machine).ok() == Some(d.id()) {
+        confirm_settings(&d, &body, Some(&d.config()), "this Mac").await?;
+    } else {
+        confirm_settings(&d, &body, None, &format!("\"{machine}\"")).await?;
+    }
     Ok(Json(d.patch_machine_config(&machine, body).await?))
 }
 
@@ -802,7 +856,91 @@ async fn patch_circle_config(
     State(d): State<AppState>,
     Json(body): Json<ConfigPatch>,
 ) -> ApiResult<Vec<crate::control::types::MachineConfigResult>> {
+    confirm_settings(&d, &body, None, "every machine of the circle").await?;
     Ok(Json(d.patch_circle_config(body).await?))
+}
+
+/// Ask on screen when `patch` loosens who may run or approve things on
+/// `place`. `current` is that machine's configuration when it is this one:
+/// what is already allowed is not asked about again.
+async fn confirm_settings(
+    d: &AppState,
+    patch: &ConfigPatch,
+    current: Option<&crate::config::Config>,
+    place: &str,
+) -> Result<(), ApiError> {
+    let changes = loosened(patch, current);
+    if changes.is_empty() {
+        return Ok(());
+    }
+    d.confirm_on_screen(
+        &format!("Change what is allowed on {place}?"),
+        &changes.join("\n"),
+    )
+    .await?;
+    Ok(())
+}
+
+/// The parts of `patch` that give other machines or programs more power.
+fn loosened(patch: &ConfigPatch, current: Option<&crate::config::Config>) -> Vec<String> {
+    let other = patch.other.as_ref();
+    let flag = |named: Option<bool>, key: &str| {
+        named.or_else(|| {
+            other?
+                .get(key)
+                .or_else(|| other?.get(&key.replace('_', "-")))?
+                .as_bool()
+        })
+    };
+    let value =
+        |key: &str| other.and_then(|o| o.get(key).or_else(|| o.get(&key.replace('_', "-"))));
+    let mut changes = Vec::new();
+    if flag(patch.allow_remote_agents, "allow_remote_agents") == Some(true)
+        && !current.is_some_and(|c| c.allow_remote_agents)
+    {
+        changes.push(
+            "• Other machines of the circle may start agent sessions (programs with a shell)."
+                .into(),
+        );
+    }
+    if flag(patch.workshop_auto_approve, "workshop_auto_approve") == Some(true)
+        && !current.is_some_and(|c| c.workshop_auto_approve)
+    {
+        changes.push("• Scripts written on other machines may run without being approved.".into());
+    }
+    let approvers = patch
+        .remote_approvers
+        .clone()
+        .or_else(|| serde_json::from_value::<Vec<String>>(value("remote_approvers")?.clone()).ok());
+    if let Some(approvers) = approvers
+        && approvers
+            .iter()
+            .any(|a| !current.is_some_and(|c| c.remote_approvers.contains(a)))
+    {
+        changes.push(format!(
+            "• These machines may approve scripts remotely: {}.",
+            approvers.join(", ")
+        ));
+    }
+    if let Some(programs) = value("agent_programs")
+        && current
+            .is_none_or(|c| serde_json::to_value(&c.agent_programs).ok().as_ref() != Some(programs))
+    {
+        changes.push(format!(
+            "• The programs started as agents change to: {programs}."
+        ));
+    }
+    if let Some(remote) = value("workshop_git_remote")
+        && !remote.is_null()
+        && current.is_none_or(|c| {
+            serde_json::to_value(&c.workshop_git_remote).ok().as_ref() != Some(remote)
+        })
+    {
+        changes.push(format!(
+            "• The workshop is pushed to the git repository {remote}."
+        ));
+    }
+    changes
 }
 
 async fn shutdown(State(d): State<AppState>) -> Json<serde_json::Value> {

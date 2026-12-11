@@ -320,6 +320,11 @@ impl Daemon {
             if self.projects.by_path(std::path::Path::new(&path)).is_some() {
                 continue;
             }
+            let whole = crate::projects::canonical(std::path::Path::new(&path));
+            if let Err(err) = whole.and_then(|p| self.check_shareable(&p)) {
+                debug!("not sharing session folder {path}: {err:#}");
+                continue;
+            }
             let ids: Vec<MachineId> = machines.into_iter().collect();
             let name = self
                 .projects

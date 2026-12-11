@@ -56,6 +56,10 @@ struct APIClient: Sendable {
         APIClient(baseURL: baseURL, token: token, timeout: timeout)
     }
 
+    /// For requests the daemon may first ask about on this Mac's screen (joining a circle,
+    /// adding a machine, approving a script, loosening a setting): its dialog waits 90 s.
+    var asking: APIClient { withTimeout(120) }
+
     // MARK: Verbs
 
     func get<Response: Decodable>(_ path: String, as type: Response.Type = Response.self) async throws -> Response {

@@ -1,0 +1,129 @@
+//! Confirmation by the person at this Mac.
+//!
+//! The control API trusts whoever holds its token, and every process of the
+//! user can read it: the menu bar app, the CLI, and any AI agent with a
+//! shell. For most requests that is the point. A few decide who controls
+//! this machine or what may run on it (joining a circle, adding a machine,
+//! accepting agent sessions from other machines, approving a script another
+//! machine wrote), and text an agent reads somewhere must not be enough to
+//! trigger them. For those the daemon itself asks on screen, in a dialog no
+//! token holder can answer.
+//!
+//! Where no dialog can be shown (no one logged in at the screen, SSH-only
+//! Macs) such requests are refused, unless `confirm_on_screen` is turned off
+//! in `config.json` by hand.
+
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, bail};
+use tracing::{info, warn};
+
+use super::Daemon;
+use crate::net::sanitize::{clean_line, clean_text};
+
+/// How long a dialog waits for an answer. Clients wait a little longer.
+const DIALOG_SECS: u64 = 90;
+/// After a "no", further questions are refused for this long, so a process
+/// can't keep asking until someone clicks the wrong button.
+const QUIET_AFTER_DENIAL: Duration = Duration::from_secs(30);
+
+/// One dialog at a time, and when the last one was declined.
+#[derive(Default)]
+pub struct ConfirmGate {
+    busy: tokio::sync::Mutex<()>,
+    denied_at: std::sync::Mutex<Option<Instant>>,
+}
+
+impl Daemon {
+    /// Ask the person at this Mac to allow `what` (one sentence, shown as the
+    /// dialog's title) with `detail` below it. `Ok` only when they click Allow.
+    pub async fn confirm_on_screen(&self, what: &str, detail: &str) -> Result<()> {
+        if !self.config().confirm_on_screen {
+            return Ok(());
+        }
+        // Automated tests run without anyone to click (debug builds only).
+        if cfg!(debug_assertions) {
+            match std::env::var("AGONSO_TEST_CONFIRM").as_deref() {
+                Ok("allow") => return Ok(()),
+                Ok("deny") => bail!("declined on this Mac's screen"),
+                _ => {}
+            }
+        }
+        let what = clean_line(what, 120);
+        let detail = clean_text(detail, 600);
+        let _one = self.confirm_gate.busy.lock().await;
+        if let Some(at) = *self.confirm_gate.denied_at.lock().unwrap()
+            && at.elapsed() < QUIET_AFTER_DENIAL
+        {
+            bail!("a confirmation was just declined on this Mac; try again in a moment");
+        }
+        info!("asking on screen: {what}");
+        match ask(&what, &detail).await {
+            Ok(true) => Ok(()),
+            Ok(false) => {
+                *self.confirm_gate.denied_at.lock().unwrap() = Some(Instant::now());
+                warn!("declined on screen: {what}");
+                bail!("declined on this Mac's screen")
+            }
+            Err(err) => {
+                warn!("could not ask on screen ({what}): {err:#}");
+                bail!(
+                    "this needs a confirmation on this Mac's screen, and no dialog could be shown \
+                     ({err:#}). On a Mac without a screen session, set \"confirm_on_screen\": false \
+                     in Agonso's config.json by hand."
+                )
+            }
+        }
+    }
+}
+
+/// Show the dialog; `Ok(true)` for Allow, `Ok(false)` for Cancel or no answer.
+#[cfg(target_os = "macos")]
+async fn ask(what: &str, detail: &str) -> Result<bool> {
+    use anyhow::Context;
+    // The texts are passed as arguments, never pasted into the script.
+    let script = format!(
+        "on run argv\n\
+         tell current application to activate\n\
+         set answer to display dialog (item 2 of argv) with title (item 1 of argv) \
+         buttons {{\"Cancel\", \"Allow\"}} default button \"Cancel\" cancel button \"Cancel\" \
+         with icon caution giving up after {DIALOG_SECS}\n\
+         if gave up of answer then return \"timeout\"\n\
+         return button returned of answer\n\
+         end run"
+    );
+    let text = format!(
+        "{what}\n\n{detail}\n\nAsked by a program using Agonso on this Mac. Allow only if this is what you are doing right now."
+    );
+    let output = tokio::time::timeout(
+        Duration::from_secs(DIALOG_SECS + 15),
+        tokio::process::Command::new("/usr/bin/osascript")
+            .arg("-e")
+            .arg(script)
+            .arg("Agonso")
+            .arg(text)
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .context("the dialog did not answer")?
+    .context("running osascript")?;
+    let answer = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if output.status.success() {
+        return Ok(answer == "Allow");
+    }
+    let error = String::from_utf8_lossy(&output.stderr);
+    // -128: the user pressed Cancel.
+    if error.contains("-128") {
+        return Ok(false);
+    }
+    bail!("{}", clean_line(&error, 200))
+}
+
+/// Other systems have no dialog to show: the apps there (the iPhone app)
+/// are the only clients of their embedded daemon and ask in their own UI.
+#[cfg(not(target_os = "macos"))]
+async fn ask(_what: &str, _detail: &str) -> Result<bool> {
+    Ok(true)
+}

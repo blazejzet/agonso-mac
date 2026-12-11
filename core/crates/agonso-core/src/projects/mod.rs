@@ -235,6 +235,63 @@ pub fn canonical(path: &Path) -> Result<PathBuf> {
     std::fs::canonicalize(&expanded).with_context(|| format!("{} not found", expanded.display()))
 }
 
+/// System folders nobody shares as a project.
+const SYSTEM_FOLDERS: &[&str] = &[
+    "/etc",
+    "/private/etc",
+    "/System",
+    "/Library",
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/var/db",
+    "/private/var/db",
+    "/var/root",
+    "/private/var/root",
+];
+
+/// Refuse folders that hold more than a project: the home folder and what is
+/// above it, its hidden folders (`.ssh`, `.aws`, `.config`) and `Library`,
+/// system folders, and Agonso's own (`own`: its data, workshop and mounts).
+/// Anything that asks over the control API, agents included, can share a
+/// folder with the circle, so the folders with keys in them are not on offer.
+pub fn check_shareable(path: &Path, home: Option<&Path>, own: &[PathBuf]) -> Result<()> {
+    let refuse = |why: &str| -> Result<()> {
+        bail!(
+            "{} can't be shared: {why}. Share a project folder.",
+            path.display()
+        )
+    };
+    if path.parent().is_none() || path == Path::new("/Users") || path == Path::new("/Volumes") {
+        return refuse("it is not one project");
+    }
+    if SYSTEM_FOLDERS.iter().any(|s| path.starts_with(s)) {
+        return refuse("it is a system folder");
+    }
+    if let Some(home) = home {
+        if home.starts_with(path) {
+            return refuse("it holds your whole home folder");
+        }
+        if let Ok(rel) = path.strip_prefix(home)
+            && let Some(std::path::Component::Normal(first)) = rel.components().next()
+        {
+            let first = first.to_string_lossy();
+            if first.starts_with('.') || first == "Library" {
+                return refuse("settings and keys of your programs live there");
+            }
+        }
+    }
+    for folder in own {
+        // (A home folder inside Agonso's folder only happens in test setups.)
+        let home_inside =
+            home.is_some_and(|h| h != folder && h.starts_with(folder) && path.starts_with(h));
+        if folder.starts_with(path) || (path.starts_with(folder) && !home_inside) {
+            return refuse("it is, or holds, one of Agonso's own folders");
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -269,5 +326,42 @@ mod tests {
         // Reload from disk.
         let again = ProjectRegistry::load(dir.path().join("projects.json")).unwrap();
         assert_eq!(again.list().len(), 1);
+    }
+
+    #[test]
+    fn only_project_folders_are_shareable() {
+        let home = Path::new("/Users/ada");
+        let own = [
+            PathBuf::from("/Users/ada/Library/Application Support/Agonso"),
+            PathBuf::from("/Users/ada/Agonso/Workshop"),
+            PathBuf::from("/Users/ada/Agonso/Mounts"),
+        ];
+        let ok = |p: &str| check_shareable(Path::new(p), Some(home), &own).is_ok();
+        assert!(ok("/Users/ada/code/site"));
+        assert!(ok("/Users/ada/Documents"));
+        assert!(ok("/Volumes/Work/site"));
+        assert!(ok("/private/tmp/demo"));
+        for bad in [
+            "/",
+            "/Users",
+            "/Users/ada",
+            "/Users/ada/.ssh",
+            "/Users/ada/.config/gh",
+            "/Users/ada/Library/Keychains",
+            "/Users/ada/Agonso",
+            "/Users/ada/Agonso/Workshop/tools",
+            "/Users/ada/Agonso/Mounts/studio/site",
+            "/etc",
+            "/private/etc/ssh",
+            "/Volumes",
+        ] {
+            assert!(!ok(bad), "{bad}");
+        }
+        // Test setups keep the home folder inside Agonso's.
+        let own = [PathBuf::from("/tmp/e2e/studio")];
+        let home = Path::new("/tmp/e2e/studio/home");
+        assert!(check_shareable(Path::new("/tmp/e2e/studio/home/code"), Some(home), &own).is_ok());
+        assert!(check_shareable(Path::new("/tmp/e2e/studio/keys"), Some(home), &own).is_err());
+        assert!(check_shareable(Path::new("/tmp/e2e/studio"), Some(home), &own).is_err());
     }
 }

@@ -248,13 +248,13 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "project_share",
-            "description": "Share a folder of this machine so other machines can mount it.",
+            "description": "Share a project folder of this machine so other machines can mount it. Read-only unless read_only is false. Home, hidden and system folders are refused.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "Absolute folder path" },
                     "to": { "type": "array", "items": { "type": "string" }, "description": "Only these machines; default: the whole circle" },
-                    "read_only": { "type": "boolean" }
+                    "read_only": { "type": "boolean", "description": "Default true. false lets the other machines change and delete files here." }
                 },
                 "required": ["path"]
             }
@@ -429,14 +429,21 @@ async fn call_tool(client: &ControlClient, name: &str, args: &Value) -> Result<S
                 read_only: args
                     .get("read_only")
                     .and_then(|v| v.as_bool())
-                    .unwrap_or(false),
+                    .unwrap_or(true),
                 description: None,
             };
             let project: crate::projects::ProjectInfo =
                 client.post("/v1/projects/share", &request).await?;
             Ok(format!(
-                "Sharing {} as '{}'; other machines can mount it as {}.<this machine>.",
-                project.path, project.name, project.name
+                "Sharing {} as '{}'{}; other machines can mount it as {}.<this machine>.",
+                project.path,
+                project.name,
+                if project.read_only {
+                    " (read-only)"
+                } else {
+                    ""
+                },
+                project.name
             ))
         }
         "projects_list" => {

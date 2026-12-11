@@ -20,6 +20,19 @@ use crate::{
 };
 
 impl Daemon {
+    /// Refuse folders that are not projects (`projects::check_shareable`).
+    pub(super) fn check_shareable(&self, path: &std::path::Path) -> Result<()> {
+        let config = self.config();
+        let whole = |p: &std::path::Path| canonical(p).unwrap_or_else(|_| p.to_path_buf());
+        let home = std::env::var_os("HOME").map(|h| whole(std::path::Path::new(&h)));
+        let own = [
+            whole(&self.paths.home),
+            whole(&config.workshop_dir),
+            whole(&config.mounts_dir),
+        ];
+        crate::projects::check_shareable(path, home.as_deref(), &own)
+    }
+
     pub async fn projects_view(&self) -> ProjectsView {
         let mut remote = Vec::new();
         let peers: Vec<(MachineId, Vec<crate::projects::ProjectSummary>)> = self
@@ -48,6 +61,7 @@ impl Daemon {
 
     pub fn share_project(&self, request: ShareProjectRequest) -> Result<ProjectInfo> {
         let path = canonical(&PathBuf::from(request.path.trim()))?;
+        self.check_shareable(&path)?;
         let existing = self.projects.by_path(&path);
         let name = match request.name.as_deref().map(str::trim) {
             Some(name) if !name.is_empty() => name.to_string(),

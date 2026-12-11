@@ -18,6 +18,7 @@
 mod agents_ext;
 mod approvals;
 mod automation;
+mod confirm;
 mod console_ext;
 mod context_ext;
 mod credentials_ext;
@@ -132,6 +133,8 @@ pub struct Daemon {
     /// Machines this one asked to send work here (`move_work`), and until
     /// when: only those may deliver without "accept agent sessions".
     handoff_expected: Mutex<HashMap<MachineId, std::time::Instant>>,
+    /// Questions asked on this Mac's screen (`confirm.rs`).
+    confirm_gate: confirm::ConfirmGate,
     workshop_sync: tokio::sync::Mutex<()>,
     /// One git round at a time; the last round's result.
     workshop_git_lock: tokio::sync::Mutex<()>,
@@ -259,6 +262,7 @@ impl Daemon {
             sessions,
             pairings: Mutex::new(HashMap::new()),
             handoff_expected: Mutex::new(HashMap::new()),
+            confirm_gate: Default::default(),
             workshop_sync: tokio::sync::Mutex::new(()),
             workshop_git_lock: tokio::sync::Mutex::new(()),
             workshop_git: Mutex::new(None),
@@ -1574,9 +1578,11 @@ impl Daemon {
                 .collect::<Result<Vec<_>>>()?;
             Visibility::Machines { ids }
         };
+        let host = request.host.unwrap_or_else(|| "127.0.0.1".into());
+        check_exposable(&self.config(), &host, request.port)?;
         self.services.expose(ServiceInfo {
             name: request.name,
-            host: request.host.unwrap_or_else(|| "127.0.0.1".into()),
+            host,
             port: request.port,
             visibility,
             provider: "manual".into(),
@@ -2132,8 +2138,34 @@ fn new_job_id() -> String {
 
 /// Settings the generic `ConfigPatch::other` may not change: renaming goes
 /// through the circle log (`machine_name`), and the control port and token
-/// file must stay where clients look for them.
-const PROTECTED_SETTINGS: &[&str] = &["machine_name", "control_port"];
+/// file must stay where clients look for them. `confirm_on_screen` is only
+/// changed by hand in `config.json`: no program may turn the question off.
+const PROTECTED_SETTINGS: &[&str] = &["machine_name", "control_port", "confirm_on_screen"];
+
+/// Agonso's own ports are not services: the control API gives full control of
+/// this machine, and the proxy and model gateway would let another machine
+/// act from here. Link-local addresses (cloud metadata) are refused too.
+fn check_exposable(config: &Config, host: &str, port: u16) -> Result<()> {
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    let address = host.parse::<std::net::IpAddr>().ok();
+    let local = host.eq_ignore_ascii_case("localhost")
+        || address.is_some_and(|a| a.is_loopback() || a.is_unspecified());
+    let own = [config.control_port, config.proxy_port, config.models_port];
+    ensure!(
+        !(local && port != 0 && own.contains(&port)),
+        "port {port} is Agonso's own and can't be shared as a service"
+    );
+    let link_local = match address {
+        Some(std::net::IpAddr::V4(a)) => a.is_link_local(),
+        Some(std::net::IpAddr::V6(a)) => (a.segments()[0] & 0xffc0) == 0xfe80,
+        None => false,
+    };
+    ensure!(
+        !link_local,
+        "{host} is a link-local address and can't be shared as a service"
+    );
+    Ok(())
+}
 
 /// `config` with `other`'s keys replaced, checked against `Config`'s types.
 fn merge_settings(
@@ -2156,9 +2188,47 @@ fn merge_settings(
         .map_err(|err| anyhow!("invalid setting: {err}"))
 }
 
+/// The name a joining machine gets: its own, made distinct from the members'
+/// names and slugs (`Mac`, `Mac 2`, …), because machines are addressed by them.
+fn distinct_name(state: &crate::circle::CircleState, id: &MachineId, wanted: &str) -> String {
+    let base = crate::net::sanitize::clean_line(wanted, crate::net::sanitize::MAX_NAME - 4);
+    let base = if base.is_empty() {
+        "machine".to_string()
+    } else {
+        base
+    };
+    let taken = |name: &str| {
+        let slug = slugify(name);
+        state
+            .members
+            .values()
+            .any(|m| m.id != *id && (m.name == name || slugify(&m.name) == slug))
+    };
+    if !taken(&base) {
+        return base;
+    }
+    (2..)
+        .map(|n| format!("{base} {n}"))
+        .find(|name| !taken(name))
+        .expect("an unbounded range")
+}
+
 #[cfg(test)]
 mod settings_tests {
     use super::*;
+
+    #[test]
+    fn own_ports_are_not_services() {
+        let config = Config::default();
+        assert!(check_exposable(&config, "127.0.0.1", 3000).is_ok());
+        assert!(check_exposable(&config, "192.168.1.20", 7770).is_ok());
+        assert!(check_exposable(&config, "127.0.0.1", config.control_port).is_err());
+        assert!(check_exposable(&config, "localhost", config.proxy_port).is_err());
+        assert!(check_exposable(&config, "[::1]", config.models_port).is_err());
+        assert!(check_exposable(&config, "169.254.169.254", 80).is_err());
+        let patch = serde_json::json!({"confirm_on_screen": false});
+        assert!(merge_settings(&config, patch.as_object().unwrap()).is_err());
+    }
 
     #[test]
     fn merges_known_settings_and_rejects_others() {
@@ -2207,29 +2277,4 @@ mod settings_tests {
             serde_json::from_value(serde_json::json!({"vscode_extension_auto": false})).unwrap();
         assert_eq!(patch.vscode_extension_auto, Some(false));
     }
-}
-
-/// The name a joining machine gets: its own, made distinct from the members'
-/// names and slugs (`Mac`, `Mac 2`, …), because machines are addressed by them.
-fn distinct_name(state: &crate::circle::CircleState, id: &MachineId, wanted: &str) -> String {
-    let base = crate::net::sanitize::clean_line(wanted, crate::net::sanitize::MAX_NAME - 4);
-    let base = if base.is_empty() {
-        "machine".to_string()
-    } else {
-        base
-    };
-    let taken = |name: &str| {
-        let slug = slugify(name);
-        state
-            .members
-            .values()
-            .any(|m| m.id != *id && (m.name == name || slugify(&m.name) == slug))
-    };
-    if !taken(&base) {
-        return base;
-    }
-    (2..)
-        .map(|n| format!("{base} {n}"))
-        .find(|name| !taken(name))
-        .expect("an unbounded range")
 }
