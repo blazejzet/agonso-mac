@@ -65,6 +65,10 @@ impl Daemon {
         let result = if source == self.id() {
             self.handoff_out(handoff).await?
         } else {
+            // Asking for work to come here: remember it, so the delivery is
+            // accepted as ours (see `handoff_receive`). Forgotten when the
+            // request ends, however it ends.
+            let _expected = (to == self.id()).then(|| ExpectedHandoff::new(self, source));
             let (mut send, mut recv) = self
                 .node
                 .open_stream(source, &Request::HandoffStart(handoff))
@@ -347,9 +351,18 @@ impl Daemon {
         offer: HandoffOffer,
         recv: &mut iroh::endpoint::RecvStream,
     ) -> Result<HandoffResult> {
-        // Bringing work back that this machine moved away, at its own request,
-        // doesn't need remote agents enabled; anything else does.
-        let bring_back = offer.requested_by == self.id()
+        offer.validate()?;
+        // Bringing work back that this machine moved away doesn't need remote
+        // agents enabled, but only when this machine asked for it just now:
+        // `requested_by` is the sender's word, the pending request is ours.
+        let asked = self
+            .handoff_expected
+            .lock()
+            .unwrap()
+            .get(&peer)
+            .is_some_and(|until| *until > std::time::Instant::now());
+        let bring_back = asked
+            && offer.requested_by == self.id()
             && offer.target_path.as_ref().is_some_and(|path| {
                 self.projects
                     .by_path(Path::new(path))
@@ -437,6 +450,7 @@ impl Daemon {
         {
             let placed = (|| -> Result<()> {
                 for rel in &conversation.paths {
+                    // `rel` was checked by `offer.validate()`: plain components only.
                     let dest = store.relocate(rel, Path::new(&offer.source_path), &target);
                     handoff::safe_conversation_path(&dest)?;
                     move_merge(&agent_dir.join(rel), &home.join(&dest))?;
@@ -538,18 +552,27 @@ impl Daemon {
 }
 
 /// Move `from` (file or folder) to `to`, merging into an existing folder.
+/// Symbolic links are never moved or followed: `from` is unpacked from
+/// another machine's archive, and a link there could point at any folder of
+/// this machine, whose contents would then be "moved".
 fn move_merge(from: &Path, to: &Path) -> Result<()> {
-    if !from.exists() {
+    let Ok(meta) = std::fs::symlink_metadata(from) else {
         return Ok(());
+    };
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    if let Ok(existing) = std::fs::symlink_metadata(to)
+        && existing.file_type().is_symlink()
+    {
+        bail!("{} is a symbolic link", to.display());
     }
     if let Some(parent) = to.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    if !to.exists() {
-        std::fs::rename(from, to)?;
-        return Ok(());
-    }
-    if from.is_dir() {
+    if meta.is_dir() {
+        // Always entry by entry, so links deeper down are skipped too.
+        std::fs::create_dir_all(to)?;
         for entry in std::fs::read_dir(from)? {
             let entry = entry?;
             move_merge(&entry.path(), &to.join(entry.file_name()))?;
@@ -558,5 +581,33 @@ fn move_merge(from: &Path, to: &Path) -> Result<()> {
     } else {
         std::fs::rename(from, to)?;
         Ok(())
+    }
+}
+
+/// An outstanding request of this machine for work from `source`; ends
+/// (and is forgotten) when dropped.
+struct ExpectedHandoff<'a> {
+    daemon: &'a Daemon,
+    source: MachineId,
+}
+
+impl<'a> ExpectedHandoff<'a> {
+    fn new(daemon: &'a Daemon, source: MachineId) -> Self {
+        daemon
+            .handoff_expected
+            .lock()
+            .unwrap()
+            .insert(source, std::time::Instant::now() + RECEIVE_TIMEOUT);
+        Self { daemon, source }
+    }
+}
+
+impl Drop for ExpectedHandoff<'_> {
+    fn drop(&mut self) {
+        self.daemon
+            .handoff_expected
+            .lock()
+            .unwrap()
+            .remove(&self.source);
     }
 }

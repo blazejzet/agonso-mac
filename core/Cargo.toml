@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/agonso-core", "crates/agonso-cli"]
 
 [workspace.package]
-version = "0.6.8"
+version = "0.6.9"
 edition = "2024"
 license = "LGPL-3.0-or-later"
 repository = "https://github.com/blazejzet/agonso-mac"

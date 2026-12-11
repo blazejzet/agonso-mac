@@ -129,6 +129,9 @@ pub struct Daemon {
     workshop: Workshop,
     sessions: Arc<SessionManager>,
     pairings: Mutex<HashMap<String, PairingJob>>,
+    /// Machines this one asked to send work here (`move_work`), and until
+    /// when: only those may deliver without "accept agent sessions".
+    handoff_expected: Mutex<HashMap<MachineId, std::time::Instant>>,
     workshop_sync: tokio::sync::Mutex<()>,
     /// One git round at a time; the last round's result.
     workshop_git_lock: tokio::sync::Mutex<()>,
@@ -255,6 +258,7 @@ impl Daemon {
             workshop,
             sessions,
             pairings: Mutex::new(HashMap::new()),
+            handoff_expected: Mutex::new(HashMap::new()),
             workshop_sync: tokio::sync::Mutex::new(()),
             workshop_git_lock: tokio::sync::Mutex::new(()),
             workshop_git: Mutex::new(None),

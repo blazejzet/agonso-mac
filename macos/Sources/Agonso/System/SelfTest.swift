@@ -146,9 +146,9 @@ enum SelfTest {
          "title":"Claude Code · x","started_at":1700000000,"started_by":"\(id)","status":{"state":"exited","code":null},"viewers":1}
         """
         let fixtures: [(String, String, (Data) throws -> Void)] = [
-            ("pairing showing_code", #"{"id":"j1","role":"host","state":"showing_code","code":"4821-amber-tiger","expires_at":1700000600}"#, { data in
+            ("pairing showing_code", #"{"id":"j1","role":"host","state":"showing_code","code":"482193-amber-tiger","expires_at":1700000600}"#, { data in
                 let job = try decode(PairingJob.self, data)
-                guard case .showingCode("4821-amber-tiger", 1700000600) = job.state else { throw fixtureError(job) }
+                guard case .showingCode("482193-amber-tiger", 1700000600) = job.state else { throw fixtureError(job) }
             }),
             ("pairing awaiting_confirmation", #"{"id":"j2","role":"guest","state":"awaiting_confirmation","request":{"id":"\#(id)","name":"Air","platform":"macos","version":"0.1.0","addr":{"id":"x","addrs":[]}}}"#, { data in
                 let job = try decode(PairingJob.self, data)

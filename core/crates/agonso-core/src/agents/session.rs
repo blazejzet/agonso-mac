@@ -100,6 +100,8 @@ impl Session {
     }
 
     fn resize(&self, cols: u16, rows: u16) {
+        let cols = cols.min(super::screen::MAX_COLS);
+        let rows = rows.min(super::screen::MAX_ROWS);
         self.screen.lock().unwrap().resize(rows, cols);
         let _ = self.master.lock().unwrap().resize(PtySize {
             rows,
@@ -221,8 +223,8 @@ impl SessionManager {
 
         let pair = native_pty_system()
             .openpty(PtySize {
-                rows: request.rows.max(5),
-                cols: request.cols.max(20),
+                rows: request.rows.clamp(5, super::screen::MAX_ROWS),
+                cols: request.cols.clamp(20, super::screen::MAX_COLS),
                 pixel_width: 0,
                 pixel_height: 0,
             })

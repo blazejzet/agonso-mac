@@ -11,6 +11,12 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 /// Lines kept above the visible screen.
 pub const SCROLLBACK_LINES: usize = 3000;
 
+/// Largest terminal a session may have. The size comes from whoever starts
+/// or views the session (also other machines) and decides how much memory
+/// the screen takes.
+pub const MAX_ROWS: u16 = 500;
+pub const MAX_COLS: u16 = 1000;
+
 pub struct Screen {
     parser: vt100::Parser,
 }
@@ -18,7 +24,11 @@ pub struct Screen {
 impl Screen {
     pub fn new(rows: u16, cols: u16) -> Self {
         Self {
-            parser: vt100::Parser::new(rows.max(2), cols.max(2), SCROLLBACK_LINES),
+            parser: vt100::Parser::new(
+                rows.clamp(2, MAX_ROWS),
+                cols.clamp(2, MAX_COLS),
+                SCROLLBACK_LINES,
+            ),
         }
     }
 
@@ -33,7 +43,9 @@ impl Screen {
 
     pub fn resize(&mut self, rows: u16, cols: u16) {
         if rows >= 2 && cols >= 2 {
-            self.parser.screen_mut().set_size(rows, cols);
+            self.parser
+                .screen_mut()
+                .set_size(rows.min(MAX_ROWS), cols.min(MAX_COLS));
         }
     }
 

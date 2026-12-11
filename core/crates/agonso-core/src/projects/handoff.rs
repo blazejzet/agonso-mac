@@ -94,6 +94,72 @@ pub struct HandoffOffer {
     pub archive_size: u64,
 }
 
+impl HandoffOffer {
+    /// Check an offer received from another machine before anything is
+    /// written: its strings become folder names, paths and command-line
+    /// arguments here.
+    pub fn validate(&self) -> Result<()> {
+        use crate::net::sanitize::{checked_path, is_token};
+        crate::services::validate_label(&self.project)?;
+        for path in [&self.source_path, &self.source_home] {
+            ensure!(
+                checked_path(path).is_some() && Path::new(path).is_absolute(),
+                "invalid path in the offer"
+            );
+        }
+        if let Some(path) = &self.target_path {
+            ensure!(
+                checked_path(path).is_some(),
+                "invalid target path in the offer"
+            );
+        }
+        ensure!(self.files.len() <= 2_000_000, "too many files");
+        for file in &self.files {
+            ensure!(
+                is_plain_relative(Path::new(file)),
+                "invalid file name {file:?} in the offer"
+            );
+        }
+        if let Some(agent) = &self.agent {
+            ensure!(is_token(&agent.adapter), "invalid agent in the offer");
+            if let Some(runtime) = &agent.runtime {
+                ensure!(is_token(runtime), "invalid runtime in the offer");
+            }
+            ensure!(agent.note.len() <= 256 * 1024, "the note is too long");
+            if let Some(conversation) = &agent.conversation {
+                // The id becomes an argument (`--resume <id>`): never an option.
+                ensure!(
+                    is_token(&conversation.id),
+                    "invalid conversation id in the offer"
+                );
+                ensure!(
+                    conversation.paths.len() <= 64,
+                    "too many conversation paths"
+                );
+                for rel in &conversation.paths {
+                    ensure!(
+                        is_plain_relative(rel),
+                        "invalid conversation path in the offer"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A relative path of plain names only (no `..`, no root, not empty).
+pub fn is_plain_relative(path: &Path) -> bool {
+    let mut any = false;
+    for part in path.components() {
+        if !matches!(part, Component::Normal(_)) {
+            return false;
+        }
+        any = true;
+    }
+    any
+}
+
 /// The agent part of a handoff.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentHandoff {
@@ -166,9 +232,27 @@ fn is_git_root(root: &Path) -> bool {
     root.join(".git").is_dir()
 }
 
+/// Options that keep git from running programs named in a repository's config.
+pub const SAFE_GIT: &[&str] = &[
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.pager=cat",
+    "-c",
+    "core.untrackedCache=false",
+];
+
+/// Largest total size an archive may unpack to.
+const MAX_UNPACKED: u64 = 200 * 1024 * 1024 * 1024;
+
 /// Tracked and untracked, not ignored, files that exist (git's view).
 fn git_files(root: &Path) -> Result<Vec<String>> {
+    // The repository may have just arrived from another machine: its config
+    // must not make this command run anything (fsmonitor, hooks, pagers).
     let out = Command::new("git")
+        .args(SAFE_GIT)
         .arg("-C")
         .arg(root)
         .args(["ls-files", "-z", "-co", "--exclude-standard"])
@@ -245,11 +329,30 @@ pub fn unpack(archive: &Path, staging: &Path) -> Result<(PathBuf, PathBuf)> {
     fs::create_dir_all(staging)?;
     let file = fs::File::open(archive)?;
     let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(io::BufReader::new(file)));
-    tar.set_preserve_permissions(true);
+    // Keeps rwx (and the exec bit); setuid, setgid and sticky bits are dropped.
+    tar.set_preserve_permissions(false);
     tar.set_preserve_mtime(true);
     tar.set_overwrite(true);
+    let mut total: u64 = 0;
     for entry in tar.entries()? {
         let mut entry = entry?;
+        total = total.saturating_add(entry.size());
+        ensure!(
+            total <= MAX_UNPACKED,
+            "the archive unpacks to too much data"
+        );
+        let kind = entry.header().entry_type();
+        ensure!(
+            kind.is_file()
+                || kind.is_dir()
+                || kind.is_symlink()
+                || kind.is_hard_link()
+                || kind.is_pax_global_extensions()
+                || kind.is_pax_local_extensions()
+                || kind.is_gnu_longname()
+                || kind.is_gnu_longlink(),
+            "unexpected entry type in the archive"
+        );
         let path = entry.path()?.to_path_buf();
         let top = path.components().next();
         let allowed = matches!(top, Some(Component::Normal(c)) if c == "project" || c == "agent");
@@ -291,6 +394,9 @@ pub fn mirror(incoming: &Path, target: &Path, files: &[String], git: bool) -> Re
             continue;
         }
         let path = target.join(&rel);
+        if !is_plain_relative(Path::new(&rel)) || goes_through_link(target, Path::new(&rel)) {
+            continue;
+        }
         if fs::remove_file(&path).is_ok()
             && let Some(parent) = path.parent()
         {
@@ -350,10 +456,11 @@ pub fn mirror(incoming: &Path, target: &Path, files: &[String], git: bool) -> Re
 }
 
 /// Create `dir` (inside `root`), replacing a file or symlink in the way.
+///
+/// Every component is checked, not only the last: a link higher up (from an
+/// earlier delivery, or made through the shared folder) would otherwise send
+/// the files that follow to wherever it points.
 fn ensure_dir(dir: &Path, root: &Path) -> Result<()> {
-    if dir.is_dir() && !fs::symlink_metadata(dir)?.file_type().is_symlink() {
-        return Ok(());
-    }
     let mut current = root.to_path_buf();
     for part in dir.strip_prefix(root)?.components() {
         current.push(part);
@@ -369,6 +476,21 @@ fn ensure_dir(dir: &Path, root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Whether a folder on the way to `rel` (below `root`) is a symbolic link.
+fn goes_through_link(root: &Path, rel: &Path) -> bool {
+    let mut current = root.to_path_buf();
+    let Some(parent) = rel.parent() else {
+        return false;
+    };
+    for part in parent.components() {
+        current.push(part);
+        if fs::symlink_metadata(&current).is_ok_and(|m| m.file_type().is_symlink()) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Where a project from `source_path` (under `source_home`) lands on this
 /// machine: the same place relative to the home folder, or
 /// `~/Agonso/Projects/<name>` when that is taken or outside home.
@@ -379,8 +501,15 @@ pub fn default_target(
     name: &str,
     usable: impl Fn(&Path) -> bool,
 ) -> PathBuf {
+    // The same place relative to home only for ordinary folders: both paths
+    // are the other machine's word, and `~/.config/…` or `~/Library/…` are
+    // not places for a project to appear in.
     if let Ok(rel) = Path::new(source_path).strip_prefix(source_home)
-        && !rel.as_os_str().is_empty()
+        && is_plain_relative(rel)
+        && !rel
+            .components()
+            .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
+        && !rel.starts_with("Library")
     {
         let same = home.join(rel);
         if usable(&same) {
@@ -553,8 +682,116 @@ mod tests {
             default_target(home, "/Users/me", "/Users/me/Code/shop", "shop", taken),
             Path::new("/Users/studio/Agonso/Projects/shop-2")
         );
+        // Hidden folders, `Library` and `..` never become the target.
+        for source in [
+            "/Users/me/.config/git",
+            "/Users/me/Library/LaunchAgents",
+            "/Users/me/x/../../y",
+        ] {
+            assert_eq!(
+                default_target(home, "/Users/me", source, "shop", all_free),
+                Path::new("/Users/studio/Agonso/Projects/shop"),
+                "{source}"
+            );
+        }
         assert!(safe_conversation_path(Path::new(".claude/projects/-x/a.jsonl")).is_ok());
         assert!(safe_conversation_path(Path::new(".ssh/authorized_keys")).is_err());
         assert!(safe_conversation_path(Path::new(".claude/projects/../../.ssh/x")).is_err());
+    }
+
+    fn offer() -> HandoffOffer {
+        HandoffOffer {
+            project: "shop".into(),
+            source_path: "/Users/me/Code/shop".into(),
+            source_home: "/Users/me".into(),
+            target_path: None,
+            files: vec!["lib/a.rs".into(), ".git/HEAD".into()],
+            git: true,
+            agent: Some(AgentHandoff {
+                adapter: "claude-code".into(),
+                runtime: Some("native".into()),
+                conversation: Some(Conversation {
+                    id: "0b7e4c1a-1111-2222-3333-444455556666".into(),
+                    paths: vec![PathBuf::from(".claude/projects/-x/a.jsonl")],
+                }),
+                note: "continue".into(),
+                cols: 120,
+                rows: 36,
+            }),
+            requested_by: iroh::SecretKey::from_bytes(&[1; 32]).public(),
+            archive_size: 1,
+        }
+    }
+
+    #[test]
+    fn offers_are_checked() {
+        assert!(offer().validate().is_ok());
+        let mut o = offer();
+        o.project = "../../.config/git".into();
+        assert!(o.validate().is_err());
+        let mut o = offer();
+        o.files.push("../outside".into());
+        assert!(o.validate().is_err());
+        let mut o = offer();
+        o.agent.as_mut().unwrap().conversation.as_mut().unwrap().id =
+            "--dangerously-skip-permissions".into();
+        assert!(o.validate().is_err());
+        let mut o = offer();
+        o.agent
+            .as_mut()
+            .unwrap()
+            .conversation
+            .as_mut()
+            .unwrap()
+            .paths = vec![PathBuf::from(".codex/sessions/../../Documents")];
+        assert!(o.validate().is_err());
+        let mut o = offer();
+        o.source_path = "relative/path".into();
+        assert!(o.validate().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mirror_does_not_write_or_delete_through_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(outside.join("keep")).unwrap();
+        fs::write(outside.join("keep/mine.txt"), "mine").unwrap();
+        fs::write(outside.join("old.txt"), "old").unwrap();
+
+        // The target has a link to a folder outside it.
+        let target = tmp.path().join("target");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("readme.md"), "r").unwrap();
+        std::os::unix::fs::symlink(&outside, target.join("a")).unwrap();
+
+        // The delivery has files "inside" that link.
+        let incoming = tmp.path().join("incoming");
+        fs::create_dir_all(incoming.join("a/keep")).unwrap();
+        fs::write(incoming.join("a/new.txt"), "new").unwrap();
+        fs::write(incoming.join("a/keep/mine.txt"), "theirs").unwrap();
+        fs::write(incoming.join("readme.md"), "r2").unwrap();
+        let files = vec![
+            "a/new.txt".to_string(),
+            "a/keep/mine.txt".into(),
+            "readme.md".into(),
+        ];
+        mirror(&incoming, &target, &files, false).unwrap();
+
+        // Outside is untouched; the link was replaced by a real folder.
+        assert_eq!(
+            fs::read_to_string(outside.join("keep/mine.txt")).unwrap(),
+            "mine"
+        );
+        assert!(outside.join("old.txt").exists());
+        assert!(!outside.join("new.txt").exists());
+        assert!(
+            !fs::symlink_metadata(target.join("a"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_to_string(target.join("a/new.txt")).unwrap(), "new");
+        assert_eq!(fs::read_to_string(target.join("readme.md")).unwrap(), "r2");
     }
 }

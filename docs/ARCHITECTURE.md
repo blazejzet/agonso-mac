@@ -60,7 +60,7 @@ are thin clients of the daemon's local control API.
 ## Pairing
 
 See `rendezvous/PROTOCOL.md`. In short: the new machine claims a
-nameplate and shows `4821-amber-tiger`; the controller types it; both run
+nameplate and shows `482193-amber-tiger`; the controller types it; both run
 SPAKE2 through the rendezvous mailbox; over the resulting encrypted channel they
 exchange iroh addresses plus signatures over the session transcript; the
 controller appends `AddMember` and sends the signed log. The rendezvous allows

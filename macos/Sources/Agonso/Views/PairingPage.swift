@@ -144,7 +144,7 @@ private struct AddContent: View {
                 Text("On the Mac you want to add, open Agonso and choose **Join a Circle** (or run `agonso pair`). Type the code it shows:")
                     .font(.dsBody)
                     .fixedSize(horizontal: false, vertical: true)
-                TextField("Code", text: $flow.typedCode, prompt: Text("e.g. 4821-amber-tiger"))
+                TextField("Code", text: $flow.typedCode, prompt: Text("e.g. 482193-amber-tiger"))
                     .textFieldStyle(.roundedBorder)
                     .font(.system(.title3, design: .monospaced))
                     .onSubmit { Task { await flow.start() } }

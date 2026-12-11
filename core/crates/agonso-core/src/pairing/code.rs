@@ -1,4 +1,4 @@
-//! Pairing codes: `<nameplate>-<word>-<word>`, e.g. `4821-amber-tiger`.
+//! Pairing codes: `<nameplate>-<word>-<word>`, e.g. `482193-amber-tiger`.
 //!
 //! The *nameplate* selects a mailbox on the rendezvous and is not secret.
 //! The whole code is the SPAKE2 password. Two words from a ~250-word list give
@@ -44,9 +44,11 @@ pub fn generate(nameplate: &str) -> String {
     format!("{nameplate}-{a}-{b}")
 }
 
-/// Random 4-digit nameplate (never starting with 0, so it reads well).
+/// Random 6-digit nameplate (never starting with 0, so it reads well).
+/// Six digits, so that holding or burning every nameplate on a rendezvous
+/// takes 900 000 connections, not 9 000.
 pub fn random_nameplate() -> String {
-    rand::rng().random_range(1000..10000).to_string()
+    rand::rng().random_range(100_000..1_000_000).to_string()
 }
 
 /// A parsed, normalized pairing code.
@@ -65,11 +67,11 @@ pub fn parse(input: &str) -> Result<PairingCode> {
         .map(|p| p.to_lowercase())
         .collect();
     if parts.len() < 3 {
-        bail!("a pairing code looks like 4821-amber-tiger");
+        bail!("a pairing code looks like 482193-amber-tiger");
     }
     let nameplate = parts[0].clone();
     if !nameplate.chars().all(|c| c.is_ascii_digit()) || !(2..=8).contains(&nameplate.len()) {
-        bail!("a pairing code must start with digits, e.g. 4821-amber-tiger");
+        bail!("a pairing code must start with digits, e.g. 482193-amber-tiger");
     }
     Ok(PairingCode {
         nameplate,
