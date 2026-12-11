@@ -45,7 +45,7 @@ dependencies = [
 
 [[package]]
 name = "agonso-cli"
-version = "0.6.14"
+version = "0.6.15"
 dependencies = [
  "agonso-core",
  "anyhow",
@@ -62,7 +62,7 @@ dependencies = [
 
 [[package]]
 name = "agonso-core"
-version = "0.6.14"
+version = "0.6.15"
 dependencies = [
  "anyhow",
  "async-trait",

@@ -21,6 +21,27 @@ use crate::{
 };
 
 const SIGNING_CONTEXT: &str = "agonso/circle-entry/v1";
+const CIRCLE_ID_CONTEXT: &str = "agonso/circle-id/v1";
+const CIRCLE_SALT_CONTEXT: &str = "agonso/circle-salt/v1";
+
+/// The id of a circle created by `controller` with `salt`: the first 16 bytes
+/// of SHA-256 over a fixed prefix, the controller's key and the salt. An id
+/// made this way belongs to one controller: whoever shows the salt proves
+/// which key created the circle, and nobody can find a salt that gives the
+/// same id for another key. (The usage service checks exactly this, so it
+/// need not take the first machine that calls itself the controller.)
+pub fn circle_id_for(controller: &MachineId, salt: &[u8]) -> String {
+    let mut bytes = CIRCLE_ID_CONTEXT.as_bytes().to_vec();
+    bytes.extend_from_slice(controller.as_bytes());
+    bytes.extend_from_slice(salt);
+    sha256_hex(&bytes)[..32].to_string()
+}
+
+/// The salt of a circle created by `key` at `ts` (hex). It is a signature, so
+/// the controller can make it again at any time and needs to store nothing.
+fn circle_salt(key: &SecretKey, ts: u64) -> String {
+    sign_hex(key, CIRCLE_SALT_CONTEXT, ts.to_string().as_bytes())
+}
 
 /// A membership operation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,11 +134,13 @@ pub struct CircleLog {
 impl CircleLog {
     /// Create a new circle controlled by `key`.
     pub fn genesis(key: &SecretKey, name: &str, controller_name: &str) -> Result<Self> {
-        let circle_id = hex::encode(rand::random::<[u8; 16]>());
+        let ts = now_secs();
+        let salt = hex::decode(circle_salt(key, ts))?;
+        let circle_id = circle_id_for(&key.public(), &salt);
         let entry = Entry {
             seq: 0,
             prev: String::new(),
-            ts: now_secs(),
+            ts,
             op: Op::Genesis {
                 circle_id,
                 name: name.to_string(),
@@ -254,6 +277,18 @@ impl CircleLog {
         )
     }
 
+    /// For the controller: the salt (hex) that shows the circle's id was made
+    /// from its key. `None` for circles created before ids were made that way
+    /// (their id is random) and on every other machine.
+    pub fn controller_proof(&self, key: &SecretKey) -> Option<String> {
+        let first = self.entries.first()?;
+        let Op::Genesis { circle_id, .. } = &first.entry.op else {
+            return None;
+        };
+        let salt = circle_salt(key, first.entry.ts);
+        (circle_id_for(&key.public(), &hex::decode(&salt).ok()?) == *circle_id).then_some(salt)
+    }
+
     pub fn genesis_hash(&self) -> Option<String> {
         self.entries.first().map(|e| e.hash())
     }
@@ -297,6 +332,37 @@ impl CircleLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn circle_id_belongs_to_its_controller() {
+        let controller = SecretKey::generate();
+        let log = CircleLog::genesis(&controller, "home", "laptop").unwrap();
+        let state = log.verify().unwrap();
+        assert_eq!(state.circle_id.len(), 32);
+        let proof = log.controller_proof(&controller).unwrap();
+        assert_eq!(log.controller_proof(&controller).unwrap(), proof);
+        assert_eq!(
+            circle_id_for(&controller.public(), &hex::decode(&proof).unwrap()),
+            state.circle_id
+        );
+        // Another machine cannot prove it, with its own salt or the controller's.
+        let other = SecretKey::generate();
+        assert!(log.controller_proof(&other).is_none());
+        assert_ne!(
+            circle_id_for(&other.public(), &hex::decode(&proof).unwrap()),
+            state.circle_id
+        );
+        // The same values as in the usage service's test.
+        let key = SecretKey::from_bytes(&[7u8; 32]);
+        assert_eq!(
+            hex::encode(key.public().as_bytes()),
+            "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c"
+        );
+        assert_eq!(
+            circle_id_for(&key.public(), &[1, 2, 3, 4]),
+            "f8ece4a557fc8ace747e8f8f1081cd08"
+        );
+    }
 
     #[test]
     fn names_are_one_clean_line() {

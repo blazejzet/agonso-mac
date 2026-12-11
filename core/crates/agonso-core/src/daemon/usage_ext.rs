@@ -184,6 +184,10 @@ impl Daemon {
             return Err(ReportError::NoCircle);
         };
         let controller = state.controller.to_string();
+        let circle_proof = members.as_ref().and_then(|_| {
+            let log = self.circle.read().unwrap();
+            log.as_ref()?.controller_proof(&self.key)
+        });
         let _guard = self.usage.report_lock.lock().await;
         self.sample_usage();
         let config = self.config();
@@ -195,6 +199,7 @@ impl Daemon {
             version: VERSION.into(),
             controller,
             members,
+            circle_proof,
             month: traffic.month,
             relay_tx: traffic.relay_tx,
             relay_rx: traffic.relay_rx,

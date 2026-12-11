@@ -209,7 +209,7 @@ final class AppModel {
     /// Status poll while the panel is closed.
     static let hiddenInterval: Duration = .seconds(15)
     /// Agents and workshop are fetched at least this often (for notifications).
-    static let backgroundInterval: TimeInterval = 30
+    static let backgroundInterval: TimeInterval = 15
     /// Service candidates probe Docker; fetch them at most this often.
     static let candidatesInterval: TimeInterval = 10
     /// While the panel is open, agents are refreshed at least this often for "Needs you".
@@ -363,6 +363,11 @@ final class AppModel {
         lastBackgroundFetch = .now
         if Date.now.timeIntervalSince(lastAgentsFetch) >= Self.backgroundInterval, let agents = try? await api.agents() {
             apply(agents: agents)
+        }
+        // The menu bar icon shows where agents are working, also outside Agonso.
+        if !(isPanelVisible && tab == .agents), let external = try? await api.external() {
+            self.external = external
+            lastExternalFetch = .now
         }
         if !(isPanelVisible && tab == .workshop), let workshop = try? await api.workshop() { apply(workshop: workshop) }
     }

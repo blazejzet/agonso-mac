@@ -18,6 +18,9 @@ enum Main {
             PanelRenderer.runAndExit(directory: arguments[index + 1], dark: arguments.contains("--dark"),
                                      samples: arguments.contains("--samples"))
         }
+        if let index = arguments.firstIndex(of: "--render-icon"), arguments.indices.contains(index + 1) {
+            MenuBarIconImage.renderSamplesAndExit(directory: arguments[index + 1])
+        }
         #endif
         AgonsoApp.main()
     }
@@ -36,15 +39,6 @@ struct AgonsoApp: App {
             MenuBarIcon(model: delegate.model)
         }
         .menuBarExtraStyle(.window)
-    }
-}
-
-/// The status item icon; hollow while the daemon is unreachable.
-private struct MenuBarIcon: View {
-    let model: AppModel
-
-    var body: some View {
-        Image(systemName: model.connection == .connected ? "circle.hexagongrid.fill" : "circle.hexagongrid")
     }
 }
 

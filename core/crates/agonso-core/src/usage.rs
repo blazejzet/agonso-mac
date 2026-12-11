@@ -297,6 +297,10 @@ pub struct UsageReport {
     /// server can tell them from machines that merely know the circle's id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub members: Option<Vec<String>>,
+    /// From the controller only, for circles whose id was made from its key:
+    /// the salt that shows it (see [`crate::circle::circle_id_for`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub circle_proof: Option<String>,
     pub month: String,
     pub relay_tx: u64,
     pub relay_rx: u64,
@@ -781,6 +785,7 @@ mod tests {
             version: "0.6.7".into(),
             controller: key.public().to_string(),
             members: None,
+            circle_proof: None,
             month: "2026-12".into(),
             relay_tx: 123_456_789,
             relay_rx: 98_765_432,
