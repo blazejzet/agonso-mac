@@ -24,6 +24,7 @@
 | 404 | guest: nobody is hosting this nameplate |
 | 409 | host: nameplate already claimed (pick another) |
 | 410 | code already used or expired |
+| 429 | too many attempts from this address (a server may limit them, e.g. 30 codes and 12 tries per 10 minutes) |
 
 Rules enforced by the `Mailbox` Durable Object:
 
@@ -33,7 +34,7 @@ Rules enforced by the `Mailbox` Durable Object:
 3. Text frames are relayed verbatim to the other side, and queued (up to 32)
    while the other side is not connected. Max 64 KiB per frame.
 4. When either side disconnects, the other is disconnected and the nameplate is burned.
-5. Everything is wiped 10 minutes after the host connects.
+5. Everything is wiped 10 minutes after the host connects. The nameplate is free again from then on, also when the code was never used.
 
 The mailbox also sends `{"type":"peer","host":bool,"guest":bool}` presence
 notifications; clients ignore them.

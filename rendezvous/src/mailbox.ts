@@ -40,10 +40,16 @@ export class Mailbox extends DurableObject {
     const url = new URL(request.url);
     const side = url.searchParams.get("side") as Side;
 
-    const state = await this.loadState();
+    let state = await this.loadState();
 
     if (state.burned) {
-      return json({ error: "code expired or already used" }, 410);
+      // A burned nameplate is cleared by its alarm. One without an alarm is a
+      // leftover (older versions could write "burned" after the wipe): free it.
+      if ((await this.ctx.storage.getAlarm()) !== null) {
+        return json({ error: "code expired or already used" }, 410);
+      }
+      await this.ctx.storage.deleteAll();
+      state = await this.loadState();
     }
     if (side === "host") {
       if (state.hostJoined) return json({ error: "nameplate in use" }, 409);
@@ -108,6 +114,8 @@ export class Mailbox extends DurableObject {
   }
 
   async alarm(): Promise<void> {
+    // Wipe first, so the close handlers triggered below find nothing to burn.
+    await this.ctx.storage.deleteAll();
     for (const ws of this.ctx.getWebSockets()) {
       try {
         ws.close(4000, "mailbox expired");
@@ -115,11 +123,14 @@ export class Mailbox extends DurableObject {
         /* already closed */
       }
     }
-    await this.ctx.storage.deleteAll();
   }
 
   private async onDisconnect(ws: WebSocket, code: number, reason: string): Promise<void> {
-    const state = await this.loadState();
+    // Nothing stored: the alarm already wiped this mailbox and closed the
+    // sockets itself. Writing "burned" now would have no alarm to clear it,
+    // and the nameplate would be lost for good.
+    const state = await this.ctx.storage.get<MailboxState>("state");
+    if (!state) return;
     // Any disconnect ends the mailbox: pairing is a single, short exchange.
     state.burned = true;
     await this.saveState(state);
