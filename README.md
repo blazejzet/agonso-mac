@@ -64,7 +64,7 @@ use `~/Library/Application Support/Agonso` and the same local ports.
    [packaging/relay/](packaging/relay/README.md) and set `relay_url` in
    `config.json` on every Mac.
 3. **Pair.** On the Mac being added run `agonso pair` (shows e.g.
-   `482193-amber-tiger`); on your laptop run `agonso add 482193-amber-tiger`.
+   `482193-amber-tiger-maple`); on your laptop run `agonso add 482193-amber-tiger-maple`.
 4. `agonso doctor` checks the rendezvous, the relay and the peers.
 
 ## Use

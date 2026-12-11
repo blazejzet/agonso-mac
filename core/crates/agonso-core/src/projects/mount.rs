@@ -21,8 +21,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use nfsserve::{
     nfs::{
-        fattr3, fileid3, filename3, ftype3, nfspath3, nfsstat3, nfstime3, sattr3, set_atime,
-        set_mode3, set_mtime, set_size3, specdata3,
+        fattr3, fileid3, filename3, ftype3, nfs_fh3, nfspath3, nfsstat3, nfstime3, sattr3,
+        set_atime, set_mode3, set_mtime, set_size3, specdata3,
     },
     tcp::{NFSTcp, NFSTcpListener},
     vfs::{DirEntry, NFSFileSystem, ReadDirResult, VFSCapabilities},
@@ -165,9 +165,21 @@ pub struct RemoteFs {
     attrs: Mutex<HashMap<fileid3, (Instant, FsAttr)>>,
     dirs: Mutex<HashMap<fileid3, (Instant, Listing)>>,
     local: Mutex<HashMap<String, LocalFile>>,
+    /// Part of every file handle. The server listens on a loopback port any
+    /// program of any user of this Mac can connect to, and NFS has no login:
+    /// what protects the files is that handles can't be guessed, and that the
+    /// first one is handed out only while Agonso itself is mounting.
+    handle_secret: [u8; 16],
+    /// Set once the mount is done: no more first handles after that.
+    mounted: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl RemoteFs {
+    /// The switch that stops the server from handing out its root handle.
+    pub fn mount_gate(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.mounted.clone()
+    }
+
     pub fn new(transport: Arc<dyn FsTransport>, read_only: bool) -> Self {
         // SAFETY: getuid/getgid have no preconditions.
         let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
@@ -180,6 +192,8 @@ impl RemoteFs {
             attrs: Mutex::new(HashMap::new()),
             dirs: Mutex::new(HashMap::new()),
             local: Mutex::new(HashMap::new()),
+            handle_secret: rand::random(),
+            mounted: Arc::default(),
         }
     }
 
@@ -333,6 +347,34 @@ impl NFSFileSystem for RemoteFs {
 
     fn root_dir(&self) -> fileid3 {
         ROOT
+    }
+
+    fn id_to_fh(&self, id: fileid3) -> nfs_fh3 {
+        let mut data = self.handle_secret.to_vec();
+        data.extend_from_slice(&id.to_le_bytes());
+        nfs_fh3 { data }
+    }
+
+    fn fh_to_id(&self, handle: &nfs_fh3) -> Result<fileid3, nfsstat3> {
+        match handle.data.split_at_checked(16) {
+            Some((secret, id)) if secret == self.handle_secret && id.len() == 8 => {
+                Ok(u64::from_le_bytes(id.try_into().expect("8 bytes")))
+            }
+            // Also what the kernel holds from before a restart: it asks again.
+            _ => Err(nfsstat3::NFS3ERR_STALE),
+        }
+    }
+
+    /// Asked by the mount protocol only, for the folder to mount.
+    async fn path_to_id(&self, path: &[u8]) -> Result<fileid3, nfsstat3> {
+        if self.mounted.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(nfsstat3::NFS3ERR_ACCES);
+        }
+        if path.iter().all(|b| *b == b'/') {
+            Ok(ROOT)
+        } else {
+            Err(nfsstat3::NFS3ERR_NOENT)
+        }
     }
 
     async fn lookup(&self, dirid: fileid3, filename: &filename3) -> Result<fileid3, nfsstat3> {
@@ -947,6 +989,7 @@ impl MountManager {
         }
 
         let fs = RemoteFs::new(transport, spec.read_only);
+        let mount_gate = fs.mount_gate();
         let listener = NFSTcpListener::bind("127.0.0.1:0", fs)
             .await
             .context("starting the local file server")?;
@@ -975,6 +1018,8 @@ impl MountManager {
             Ok(Err(err)) => Some(err.to_string()),
             Err(_) => Some("mount_nfs timed out".into()),
         };
+        // Mounted (or not): nobody else gets a first handle from this server.
+        mount_gate.store(true, std::sync::atomic::Ordering::SeqCst);
         if let Some(reason) = failure {
             server.abort();
             let _ = std::fs::remove_dir(&point);

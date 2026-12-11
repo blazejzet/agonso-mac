@@ -84,13 +84,15 @@ impl Daemon {
         let mut next_report = Instant::now();
         let mut next_save = Instant::now() + SAVE_EVERY;
         let mut failures: u32 = 0;
-        let mut circle = self.circle_id();
+        let mut circle = self.reported_circle();
         loop {
             self.sample_usage();
             let now = Instant::now();
             // Joined (or created) a circle: report right away. Agonso's relay may admit only
             // machines that have reported (`relay_access: registered` in the Worker).
-            let current = self.circle_id();
+            // The controller also reports when the circle's machines change:
+            // its list is what admits a new machine and drops a removed one.
+            let current = self.reported_circle();
             if current != circle {
                 if current.is_some() {
                     info!("circle changed: reporting relay usage now");
@@ -164,11 +166,24 @@ impl Daemon {
         self.circle_state().map(|s| s.circle_id)
     }
 
+    /// What the reports say about the circle: its id and, on the controller,
+    /// its machines. A change means "report now".
+    fn reported_circle(&self) -> Option<(String, Option<Vec<String>>)> {
+        let state = self.circle_state()?;
+        let members = (state.controller == self.id())
+            .then(|| state.members.keys().map(|id| id.to_string()).collect());
+        Some((state.circle_id, members))
+    }
+
     /// Report this month's totals to the Worker and keep its answer.
     async fn report_usage(&self) -> Result<(), ReportError> {
-        let Some(circle) = self.circle_id() else {
+        let Some(state) = self.circle_state() else {
             return Err(ReportError::NoCircle);
         };
+        let Some((circle, members)) = self.reported_circle() else {
+            return Err(ReportError::NoCircle);
+        };
+        let controller = state.controller.to_string();
         let _guard = self.usage.report_lock.lock().await;
         self.sample_usage();
         let config = self.config();
@@ -178,6 +193,8 @@ impl Daemon {
             machine: self.id().to_string(),
             platform: std::env::consts::OS.into(),
             version: VERSION.into(),
+            controller,
+            members,
             month: traffic.month,
             relay_tx: traffic.relay_tx,
             relay_rx: traffic.relay_rx,

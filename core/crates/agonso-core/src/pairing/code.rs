@@ -1,9 +1,11 @@
-//! Pairing codes: `<nameplate>-<word>-<word>`, e.g. `482193-amber-tiger`.
+//! Pairing codes: `<nameplate>-<word>-<word>-<word>`, e.g. `482193-amber-tiger-maple`.
 //!
 //! The *nameplate* selects a mailbox on the rendezvous and is not secret.
-//! The whole code is the SPAKE2 password. Two words from a ~250-word list give
-//! ~16 bits of entropy, which is plenty because the rendezvous allows exactly
-//! one guess per nameplate and the code expires after 10 minutes.
+//! The whole code is the SPAKE2 password. Three words from a ~250-word list
+//! give ~24 bits of entropy: the rendezvous allows exactly one guess per
+//! nameplate and the code expires after 10 minutes, so whoever tries to answer
+//! a code in place of the controller is right once in 15 million times.
+//! (Codes with two words, from earlier versions, are still accepted.)
 
 use anyhow::{Result, bail};
 use rand::Rng;
@@ -39,9 +41,8 @@ const WORDS: &[&str] = &[
 /// Generate the secret part of a code for a given nameplate.
 pub fn generate(nameplate: &str) -> String {
     let mut rng = rand::rng();
-    let a = WORDS[rng.random_range(0..WORDS.len())];
-    let b = WORDS[rng.random_range(0..WORDS.len())];
-    format!("{nameplate}-{a}-{b}")
+    let mut word = || WORDS[rng.random_range(0..WORDS.len())];
+    format!("{nameplate}-{}-{}-{}", word(), word(), word())
 }
 
 /// Random 6-digit nameplate (never starting with 0, so it reads well).
@@ -67,11 +68,11 @@ pub fn parse(input: &str) -> Result<PairingCode> {
         .map(|p| p.to_lowercase())
         .collect();
     if parts.len() < 3 {
-        bail!("a pairing code looks like 482193-amber-tiger");
+        bail!("a pairing code looks like 482193-amber-tiger-maple");
     }
     let nameplate = parts[0].clone();
     if !nameplate.chars().all(|c| c.is_ascii_digit()) || !(2..=8).contains(&nameplate.len()) {
-        bail!("a pairing code must start with digits, e.g. 482193-amber-tiger");
+        bail!("a pairing code must start with digits, e.g. 482193-amber-tiger-maple");
     }
     Ok(PairingCode {
         nameplate,
@@ -89,6 +90,8 @@ mod tests {
         let parsed = parse(&code.to_uppercase().replace('-', "  ")).unwrap();
         assert_eq!(parsed.nameplate, "4821");
         assert_eq!(parsed.full, code);
+        assert_eq!(code.split('-').count(), 4);
+        assert!(parse("482193-amber-tiger-maple").is_ok());
         assert!(parse("amber-tiger").is_err());
         assert!(parse("12a-amber-tiger").is_err());
     }

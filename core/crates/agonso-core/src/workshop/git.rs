@@ -77,7 +77,17 @@ pub fn validate_branch(branch: &str) -> Result<()> {
 
 /// One round: commit local changes, merge the remote branch, push.
 /// Returns the short hash of `HEAD` afterwards.
-pub fn sync(dir: &Path, remote: &str, branch: &str, machine: &str) -> Result<String> {
+///
+/// `withheld` are files the workshop does not sync because they look like
+/// secrets: they stay on this disk only, so they are kept out of the
+/// repository too (and taken out of it if an earlier round put them in).
+pub fn sync(
+    dir: &Path,
+    remote: &str,
+    branch: &str,
+    machine: &str,
+    withheld: &[String],
+) -> Result<String> {
     validate_remote(remote)?;
     validate_branch(branch)?;
     let git = Git { dir };
@@ -93,6 +103,10 @@ pub fn sync(dir: &Path, remote: &str, branch: &str, machine: &str) -> Result<Str
     }
 
     git.run(&["add", "-A"])?;
+    for path in withheld {
+        let spec = format!(":(literal){path}");
+        git.run(&["rm", "-q", "--cached", "--ignore-unmatch", "--", &spec])?;
+    }
     if !git.succeeds(&["diff", "--cached", "--quiet"]) {
         let changed = git.output(&["diff", "--cached", "--name-only"])?;
         let files: Vec<&str> = changed.lines().collect();
@@ -292,10 +306,10 @@ mod tests {
         std::fs::write(a.join("tool.sh"), "echo a\n").unwrap();
         std::fs::write(a.join(".versions/tool@v1.sh"), "echo a\n").unwrap();
 
-        let first = sync(&a, &remote, "main", "A").unwrap();
+        let first = sync(&a, &remote, "main", "A", &[]).unwrap();
         assert!(!first.is_empty());
         // An empty workshop adopts the repository.
-        sync(&b, &remote, "main", "B").unwrap();
+        sync(&b, &remote, "main", "B", &[]).unwrap();
         assert_eq!(
             std::fs::read_to_string(b.join("tool.sh")).unwrap(),
             "echo a\n"
@@ -304,17 +318,29 @@ mod tests {
 
         // Both edit; both changes end up everywhere.
         std::fs::write(b.join("other.md"), "from b\n").unwrap();
-        sync(&b, &remote, "main", "B").unwrap();
+        sync(&b, &remote, "main", "B", &[]).unwrap();
         std::fs::write(a.join("tool.sh"), "echo a2\n").unwrap();
-        sync(&a, &remote, "main", "A").unwrap();
+        sync(&a, &remote, "main", "A", &[]).unwrap();
         assert_eq!(
             std::fs::read_to_string(a.join("other.md")).unwrap(),
             "from b\n"
         );
-        sync(&b, &remote, "main", "B").unwrap();
+        sync(&b, &remote, "main", "B", &[]).unwrap();
         assert_eq!(
             std::fs::read_to_string(b.join("tool.sh")).unwrap(),
             "echo a2\n"
         );
+
+        // A file the workshop withholds never reaches the repository, and one
+        // that got there earlier is taken out; it stays on the disk it is on.
+        std::fs::write(a.join("keys.sh"), "TOKEN=1\n").unwrap();
+        sync(&a, &remote, "main", "A", &["keys.sh".into()]).unwrap();
+        sync(&b, &remote, "main", "B", &[]).unwrap();
+        assert!(a.join("keys.sh").exists());
+        assert!(!b.join("keys.sh").exists());
+        sync(&a, &remote, "main", "A", &["tool.sh".into()]).unwrap();
+        sync(&b, &remote, "main", "B", &[]).unwrap();
+        assert!(a.join("tool.sh").exists());
+        assert!(!b.join("tool.sh").exists());
     }
 }

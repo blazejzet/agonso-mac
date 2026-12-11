@@ -5,17 +5,25 @@
 //! one [`FsReply`] frame, and `Data` is followed by `len` raw bytes.
 //!
 //! Paths are relative to the project folder, `/`-separated, without `.` or
-//! `..`. [`serve`] confines every operation to the folder: parents are
-//! resolved and must stay inside it, and files are opened with `O_NOFOLLOW`
-//! so a symlink can't lead outside. Symlinks themselves are served as
-//! symlinks; the client's kernel resolves them on the client side.
+//! `..`. [`serve`] confines every operation to the folder: it walks down from
+//! the project folder one directory at a time without following symlinks,
+//! and then works relative to the directory it has open (`openat` and
+//! friends), never by path again. A symlink can't lead outside, also not one
+//! put in place between a check and the operation. Symlinks themselves are
+//! served as symlinks; the client's kernel resolves them on the client side.
 
 use std::{
-    fs::{self, File, OpenOptions},
+    ffi::CString,
+    fs::{self, File},
     io::{self, Read, Seek, SeekFrom, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
-    path::{Path, PathBuf},
+    os::fd::OwnedFd,
+    path::Path,
     time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use rustix::fs::{
+    AtFlags, Dir, FileType, Mode, OFlags, fchmod, fstat, mkdirat, openat, readlinkat, renameat,
+    statat, symlinkat, unlinkat,
 };
 
 use serde::{Deserialize, Serialize};
@@ -210,31 +218,32 @@ pub fn serve(root: &Path, read_only: bool, op: &FsOp, data: &[u8]) -> (FsReply, 
 }
 
 fn run(root: &Path, op: &FsOp, data: &[u8]) -> io::Result<(FsReply, Vec<u8>)> {
-    let attr_of = |path: &Path| -> io::Result<FsReply> {
-        Ok(FsReply::Attr {
-            attr: attr(&fs::symlink_metadata(path)?),
-        })
-    };
     let reply = match op {
-        FsOp::Stat { path } => attr_of(&resolve(root, path)?)?,
+        FsOp::Stat { path } => FsReply::Attr {
+            attr: place(root, path)?.attr()?,
+        },
         FsOp::List { path } => {
-            let dir = resolve(root, path)?;
+            let dir = place(root, path)?.open(OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty())?;
             let mut entries = Vec::new();
-            for entry in fs::read_dir(&dir)? {
+            for entry in Dir::read_from(&dir)? {
                 let entry = entry?;
-                let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+                let name = entry.file_name();
+                if name.to_bytes() == b"." || name.to_bytes() == b".." {
+                    continue;
+                }
+                let Ok(stat) = statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW) else {
                     continue; // vanished meanwhile
                 };
                 entries.push(FsEntry {
-                    name: entry.file_name().to_string_lossy().to_string(),
-                    attr: attr(&meta),
+                    name: name.to_string_lossy().to_string(),
+                    attr: attr(&stat),
                 });
             }
             entries.sort_by(|a, b| a.name.cmp(&b.name));
             FsReply::Entries { entries }
         }
         FsOp::Read { path, offset, len } => {
-            let mut file = open(&resolve(root, path)?, OpenOptions::new().read(true))?;
+            let mut file = File::from(place(root, path)?.open(OFlags::RDONLY, Mode::empty())?);
             let size = file.metadata()?.len();
             file.seek(SeekFrom::Start(*offset))?;
             let mut buf = Vec::with_capacity((*len).min(MAX_IO) as usize);
@@ -249,12 +258,11 @@ fn run(root: &Path, op: &FsOp, data: &[u8]) -> io::Result<(FsReply, Vec<u8>)> {
             ));
         }
         FsOp::Write { path, offset, .. } => {
-            let path = resolve(root, path)?;
-            let mut file = open(&path, OpenOptions::new().write(true))?;
+            let mut file = File::from(place(root, path)?.open(OFlags::WRONLY, Mode::empty())?);
             file.seek(SeekFrom::Start(*offset))?;
             file.write_all(data)?;
             FsReply::Attr {
-                attr: attr(&file.metadata()?),
+                attr: attr(&fstat(&file)?),
             }
         }
         FsOp::Create {
@@ -262,39 +270,44 @@ fn run(root: &Path, op: &FsOp, data: &[u8]) -> io::Result<(FsReply, Vec<u8>)> {
             mode,
             exclusive,
         } => {
-            let path = resolve(root, path)?;
-            let mut options = OpenOptions::new();
-            options.write(true).mode(mode & 0o7777);
+            let mut flags = OFlags::WRONLY | OFlags::CREATE;
             if *exclusive {
-                options.create_new(true);
-            } else {
-                options.create(true);
+                flags |= OFlags::EXCL;
             }
-            let file = open(&path, &mut options)?;
+            let file = place(root, path)?
+                .child()?
+                .open(flags, permissions(*mode))?;
             FsReply::Attr {
-                attr: attr(&file.metadata()?),
+                attr: attr(&fstat(&file)?),
             }
         }
         FsOp::Mkdir { path, mode } => {
-            let path = resolve(root, path)?;
-            fs::create_dir(&path)?;
-            fs::set_permissions(&path, fs::Permissions::from_mode(mode & 0o7777))?;
-            attr_of(&path)?
+            let place = place(root, path)?.child()?;
+            mkdirat(&place.dir, &place.name, permissions(*mode))?;
+            // Exactly the asked mode, whatever this process's umask is.
+            let dir = place.open(OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty())?;
+            fchmod(&dir, permissions(*mode))?;
+            FsReply::Attr {
+                attr: attr(&fstat(&dir)?),
+            }
         }
         FsOp::Remove { path } => {
-            let path = resolve_child(root, path)?;
-            if fs::symlink_metadata(&path)?.is_dir() {
+            let place = place(root, path)?.child()?;
+            if place.attr()?.file_type == FsKind::Dir {
                 return Err(errno(21, "is a directory")); // EISDIR
             }
-            fs::remove_file(path)?;
+            unlinkat(&place.dir, &place.name, AtFlags::empty())?;
             FsReply::Done
         }
         FsOp::Rmdir { path } => {
-            fs::remove_dir(resolve_child(root, path)?)?;
+            let place = place(root, path)?.child()?;
+            unlinkat(&place.dir, &place.name, AtFlags::REMOVEDIR)?;
             FsReply::Done
         }
         FsOp::Rename { from, to } => {
-            fs::rename(resolve_child(root, from)?, resolve_child(root, to)?)?;
+            let from = place(root, from)?.child()?;
+            let to = place(root, to)?.child()?;
+            renameat(&from.dir, &from.name, &to.dir, &to.name)?;
             FsReply::Done
         }
         FsOp::SetAttr {
@@ -304,21 +317,24 @@ fn run(root: &Path, op: &FsOp, data: &[u8]) -> io::Result<(FsReply, Vec<u8>)> {
             atime,
             mtime,
         } => {
-            let path = resolve(root, path)?;
-            let meta = fs::symlink_metadata(&path)?;
-            if meta.file_type().is_symlink() {
+            let place = place(root, path)?;
+            let before = place.attr()?;
+            if before.file_type == FsKind::Symlink {
                 // Nothing to change on a symlink itself that clients rely on.
-                return Ok((FsReply::Attr { attr: attr(&meta) }, Vec::new()));
+                return Ok((FsReply::Attr { attr: before }, Vec::new()));
             }
             if let Some(mode) = mode {
-                fs::set_permissions(&path, fs::Permissions::from_mode(mode & 0o7777))?;
+                place.chmod(permissions(*mode))?;
             }
             if size.is_some() || atime.is_some() || mtime.is_some() {
-                let file = if meta.is_dir() {
-                    File::open(&path)?
+                let flags = if before.file_type == FsKind::Dir {
+                    OFlags::RDONLY | OFlags::DIRECTORY
+                } else if size.is_some() {
+                    OFlags::RDWR
                 } else {
-                    open(&path, OpenOptions::new().write(size.is_some()).read(true))?
+                    OFlags::RDONLY
                 };
+                let file = File::from(place.open(flags, Mode::empty())?);
                 if let Some(size) = size {
                     file.set_len(*size)?;
                 }
@@ -333,33 +349,43 @@ fn run(root: &Path, op: &FsOp, data: &[u8]) -> io::Result<(FsReply, Vec<u8>)> {
                     file.set_times(times)?;
                 }
             }
-            attr_of(&path)?
+            FsReply::Attr {
+                attr: place.attr()?,
+            }
         }
         FsOp::Symlink { path, target } => {
-            let path = resolve(root, path)?;
-            std::os::unix::fs::symlink(target, &path)?;
-            attr_of(&path)?
+            let place = place(root, path)?.child()?;
+            symlinkat(target.as_str(), &place.dir, &place.name)?;
+            FsReply::Attr {
+                attr: place.attr()?,
+            }
         }
-        FsOp::ReadLink { path } => FsReply::Link {
-            target: fs::read_link(resolve(root, path)?)?
-                .to_string_lossy()
-                .to_string(),
-        },
+        FsOp::ReadLink { path } => {
+            let place = place(root, path)?.child()?;
+            FsReply::Link {
+                target: readlinkat(&place.dir, &place.name, Vec::new())?
+                    .to_string_lossy()
+                    .to_string(),
+            }
+        }
     };
     Ok((reply, Vec::new()))
 }
 
-/// Open without following a final symlink.
-fn open(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
-    options.custom_flags(libc::O_NOFOLLOW).open(path)
+/// A place inside the project: the directory that holds it, opened without
+/// following a symlink anywhere on the way down from the project folder, and
+/// its name there. Everything is then done relative to that open directory,
+/// so nothing the other side does to the path meanwhile (swapping a folder
+/// for a symlink) can move an operation outside the project. `name` is empty
+/// for the project folder itself.
+struct Place {
+    dir: OwnedFd,
+    name: CString,
 }
 
-/// Resolve `rel` inside `root`: no `.`/`..`, and the parent directory
-/// (symlinks resolved) must be inside `root`. The last component is not
-/// followed.
-pub fn resolve(root: &Path, rel: &str) -> io::Result<PathBuf> {
-    let mut path = root.to_path_buf();
-    let mut any = false;
+/// Walk `rel` down from `root` (canonical): no `.`/`..`, no symlinked folders.
+fn place(root: &Path, rel: &str) -> io::Result<Place> {
+    let mut parts = Vec::new();
     for part in rel.split('/') {
         if part.is_empty() {
             continue;
@@ -367,56 +393,117 @@ pub fn resolve(root: &Path, rel: &str) -> io::Result<PathBuf> {
         if part == "." || part == ".." || part.contains('\0') {
             return Err(errno(EINVAL, "invalid path"));
         }
-        path.push(part);
-        any = true;
+        parts.push(part);
     }
-    if !any {
-        return Ok(path);
+    let walk = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let mut dir = rustix::fs::open(root, walk, Mode::empty())?;
+    let name = parts.pop().unwrap_or_default();
+    for part in parts {
+        dir = match openat(&dir, part, walk | OFlags::NOFOLLOW, Mode::empty()) {
+            Ok(next) => next,
+            Err(err) => {
+                // A symlink where a folder should be: the client resolves
+                // links itself, so this is only ever a way out.
+                let link = statat(&dir, part, AtFlags::SYMLINK_NOFOLLOW)
+                    .is_ok_and(|s| FileType::from_raw_mode(s.st_mode as _) == FileType::Symlink);
+                return Err(if link {
+                    errno(EACCES, "path leaves the project")
+                } else {
+                    err.into()
+                });
+            }
+        };
     }
-    let parent = path.parent().unwrap_or(root);
-    let parent = fs::canonicalize(parent)?;
-    if !parent.starts_with(root) {
-        return Err(errno(EACCES, "path leaves the project"));
-    }
-    Ok(parent.join(path.file_name().unwrap_or_default()))
+    Ok(Place {
+        dir,
+        name: CString::new(name).map_err(|_| errno(EINVAL, "invalid path"))?,
+    })
 }
 
-/// Like [`resolve`], but never the project root itself.
-fn resolve_child(root: &Path, rel: &str) -> io::Result<PathBuf> {
-    let path = resolve(root, rel)?;
-    if path == root {
-        return Err(errno(EACCES, "can't change the project folder itself"));
+impl Place {
+    fn is_root(&self) -> bool {
+        self.name.as_bytes().is_empty()
     }
-    Ok(path)
-}
 
-fn attr(meta: &fs::Metadata) -> FsAttr {
-    let file_type = meta.file_type();
-    FsAttr {
-        file_type: if file_type.is_symlink() {
-            FsKind::Symlink
-        } else if file_type.is_dir() {
-            FsKind::Dir
-        } else if file_type.is_file() {
-            FsKind::File
+    /// For operations that create, remove or rename: never the project folder itself.
+    fn child(self) -> io::Result<Self> {
+        if self.is_root() {
+            return Err(errno(EACCES, "can't change the project folder itself"));
+        }
+        Ok(self)
+    }
+
+    /// Attributes, of a symlink itself.
+    fn attr(&self) -> io::Result<FsAttr> {
+        Ok(attr(&if self.is_root() {
+            fstat(&self.dir)?
         } else {
-            FsKind::Other
+            statat(&self.dir, &self.name, AtFlags::SYMLINK_NOFOLLOW)?
+        }))
+    }
+
+    /// Open it; a symlink is never followed.
+    fn open(&self, flags: OFlags, mode: Mode) -> io::Result<OwnedFd> {
+        // NONBLOCK: a pipe or device in the project must not hang the server.
+        let flags = flags | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+        Ok(if self.is_root() {
+            openat(&self.dir, c".", flags, mode)?
+        } else {
+            openat(&self.dir, &self.name, flags, mode)?
+        })
+    }
+
+    fn chmod(&self, mode: Mode) -> io::Result<()> {
+        if self.is_root() {
+            return Ok(fchmod(&self.dir, mode)?);
+        }
+        // By name where the system can do that without following a link
+        // (a file without read permission can't be opened to change it).
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            Ok(rustix::fs::chmodat(
+                &self.dir,
+                &self.name,
+                mode,
+                AtFlags::SYMLINK_NOFOLLOW,
+            )?)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        {
+            Ok(fchmod(self.open(OFlags::RDONLY, Mode::empty())?, mode)?)
+        }
+    }
+}
+
+fn permissions(mode: u32) -> Mode {
+    Mode::from_bits_truncate((mode & 0o7777) as _)
+}
+
+// The field types differ between systems.
+#[allow(clippy::unnecessary_cast)]
+fn attr(stat: &rustix::fs::Stat) -> FsAttr {
+    FsAttr {
+        file_type: match FileType::from_raw_mode(stat.st_mode as _) {
+            FileType::Symlink => FsKind::Symlink,
+            FileType::Directory => FsKind::Dir,
+            FileType::RegularFile => FsKind::File,
+            _ => FsKind::Other,
         },
-        size: meta.len(),
-        mode: meta.mode() & 0o7777,
-        nlink: meta.nlink() as u32,
-        ino: meta.ino(),
+        size: stat.st_size as u64,
+        mode: stat.st_mode as u32 & 0o7777,
+        nlink: stat.st_nlink as u32,
+        ino: stat.st_ino as u64,
         atime: FsTime {
-            secs: meta.atime(),
-            nanos: meta.atime_nsec() as u32,
+            secs: stat.st_atime as i64,
+            nanos: stat.st_atime_nsec as u32,
         },
         mtime: FsTime {
-            secs: meta.mtime(),
-            nanos: meta.mtime_nsec() as u32,
+            secs: stat.st_mtime as i64,
+            nanos: stat.st_mtime_nsec as u32,
         },
         ctime: FsTime {
-            secs: meta.ctime(),
-            nanos: meta.ctime_nsec() as u32,
+            secs: stat.st_ctime as i64,
+            nanos: stat.st_ctime_nsec as u32,
         },
     }
 }
@@ -425,7 +512,7 @@ fn attr(meta: &fs::Metadata) -> FsAttr {
 mod tests {
     use super::*;
 
-    fn root() -> (tempfile::TempDir, PathBuf) {
+    fn root() -> (tempfile::TempDir, std::path::PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(dir.path()).unwrap().join("proj");
         fs::create_dir(&root).unwrap();
@@ -572,6 +659,37 @@ mod tests {
             b"",
         );
         assert!(matches!(reply, FsReply::Error { errno: EACCES, .. }));
+        // Nor a symlink to a folder inside the project (the client follows
+        // links itself; the server never walks through one), for any operation.
+        fs::create_dir(root.join("real")).unwrap();
+        fs::write(root.join("real/a.txt"), "a").unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("alias")).unwrap();
+        for op in [
+            FsOp::Stat {
+                path: "alias/a.txt".into(),
+            },
+            FsOp::Remove {
+                path: "alias/a.txt".into(),
+            },
+            FsOp::Create {
+                path: "up/planted".into(),
+                mode: 0o644,
+                exclusive: false,
+            },
+            FsOp::Rename {
+                from: "real/a.txt".into(),
+                to: "up/a.txt".into(),
+            },
+            FsOp::List { path: "up".into() },
+        ] {
+            let (reply, _) = serve(&root, false, &op, b"");
+            assert!(
+                matches!(reply, FsReply::Error { .. }),
+                "{op:?} went through a symlink: {reply:?}"
+            );
+        }
+        assert!(root.join("real/a.txt").exists());
+        assert!(!dir.path().join("planted").exists());
         // Read-only shares refuse writes.
         let (reply, _) = serve(
             &root,

@@ -29,6 +29,11 @@ pub const DEFAULT_FEED_BASE: Option<&str> = None;
 /// Where people download this edition by hand.
 pub const DOWNLOAD_PAGE: &str = "https://github.com/blazejzet/agonso-mac";
 
+/// The Apple developer team that signs this edition's releases. This
+/// edition is built by whoever uses it: updates must be signed by the team
+/// of the installed copy, if it has one.
+pub const SIGNING_TEAM: Option<&str> = None;
+
 /// No relay plans, usage reports or App Store licenses.
 pub const RELAY_PLANS: bool = false;
 

@@ -78,10 +78,17 @@ impl Daemon {
         let dir = self.workshop.dir().to_path_buf();
         let machine = config.machine_name.clone();
         let (r, b) = (remote.clone(), branch.clone());
-        let result = tokio::task::spawn_blocking(move || git::sync(&dir, &r, &b, &machine))
-            .await
-            .map_err(|err| anyhow!("git round panicked: {err}"))
-            .and_then(|r| r);
+        let withheld: Vec<String> = self
+            .workshop
+            .blocked()
+            .into_iter()
+            .map(|b| b.path)
+            .collect();
+        let result =
+            tokio::task::spawn_blocking(move || git::sync(&dir, &r, &b, &machine, &withheld))
+                .await
+                .map_err(|err| anyhow!("git round panicked: {err}"))
+                .and_then(|r| r);
         let mut slot = self.workshop_git.lock().unwrap();
         let previous = slot
             .take()

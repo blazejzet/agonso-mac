@@ -50,7 +50,9 @@ documentation.
 
 ## Operate
 
-- Upgrade iroh: re-run the install command with `IROH_VERSION=<version>`
+- Upgrade iroh: re-run the install command with `IROH_VERSION=<version>` and
+  `IROH_SHA256=<sha256 of the release file>` (the installer checks the download and
+  knows the checksums only of the version it was written for)
   matching `core/Cargo.lock` (it replaces the binary and restarts).
 - Logs: `journalctl -u iroh-relay -f`; metrics: `curl -s 127.0.0.1:9090/metrics`
   on the server. Let's Encrypt certificates renew automatically.

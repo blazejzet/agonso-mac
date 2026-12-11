@@ -60,7 +60,7 @@ enum Command {
     Pair,
     /// Add a machine to your circle with the code it shows.
     Add {
-        /// The code shown on the other machine, e.g. 482193-amber-tiger.
+        /// The code shown on the other machine, e.g. 482193-amber-tiger-maple.
         code: Vec<String>,
         /// Do not ask for confirmation.
         #[arg(long, short)]

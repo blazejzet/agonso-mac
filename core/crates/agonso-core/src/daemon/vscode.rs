@@ -178,6 +178,10 @@ impl Daemon {
         })?;
         let port = free_port()?;
         let token = hex::encode(rand::random::<[u8; 16]>());
+        // In a private file, not on the command line: every process of every
+        // user on this Mac can read the arguments of a running program.
+        let token_file = self.paths.home.join("vscode-server.token");
+        crate::util::write_private_atomic(&token_file, token.as_bytes())?;
         info!("starting VS Code web server on 127.0.0.1:{port}");
         let child = tokio::process::Command::new(&cli)
             .args([
@@ -186,8 +190,8 @@ impl Daemon {
                 "127.0.0.1",
                 "--port",
                 &port.to_string(),
-                "--connection-token",
-                &token,
+                "--connection-token-file",
+                &token_file.to_string_lossy(),
                 "--accept-server-license-terms",
                 "--disable-telemetry",
             ])

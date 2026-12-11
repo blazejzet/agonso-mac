@@ -266,6 +266,14 @@ impl Updater {
                     inner.latest = Some(manifest.clone());
                     Ok(Some(manifest))
                 } else {
+                    // A feed should never offer less than what is installed:
+                    // an old copy of it would hide every later update.
+                    if is_newer(VERSION, &manifest.version).unwrap_or(false) {
+                        warn!(
+                            "the update feed offers {} but this is {VERSION}: the feed is out of date",
+                            manifest.version
+                        );
+                    }
                     inner.state = UpdateState::UpToDate;
                     inner.latest = None;
                     Ok(None)

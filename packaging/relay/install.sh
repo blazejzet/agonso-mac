@@ -21,6 +21,24 @@ esac
 URL="https://github.com/n0-computer/iroh/releases/download/v$IROH_VERSION/iroh-relay-v$IROH_VERSION-$ARCH-unknown-linux-musl.tar.gz"
 TMP="$(mktemp -d)"
 curl -fsSL "$URL" -o "$TMP/relay.tar.gz"
+# The binary runs as a network-facing service and this script runs as root: it is
+# installed only when it is the file that was published. Checksums of the releases this
+# package was written for are below; for another IROH_VERSION give IROH_SHA256 yourself
+# (the "digest" GitHub shows next to the file on the release page).
+case "$IROH_VERSION-$ARCH" in
+  1.5.0-x86_64)  KNOWN=935892e4ad570d694f7ad2780f800077b99fd72d9a56ac982792fdd04ef631b4 ;;
+  1.5.0-aarch64) KNOWN=99a14d2ff541711f1b175a15e0c1571a45f46c171d655cda29849d91d90a5c9c ;;
+  *) KNOWN="" ;;
+esac
+WANT="${IROH_SHA256:-$KNOWN}"
+if [[ -z "$WANT" ]]; then
+  echo "no checksum known for iroh-relay $IROH_VERSION ($ARCH); set IROH_SHA256" >&2; rm -rf "$TMP"; exit 1
+fi
+GOT="$(sha256sum "$TMP/relay.tar.gz" | cut -d' ' -f1)"
+if [[ "$GOT" != "$WANT" ]]; then
+  echo "checksum mismatch for $URL" >&2; echo "  expected $WANT" >&2; echo "  got      $GOT" >&2
+  rm -rf "$TMP"; exit 1
+fi
 tar -xzf "$TMP/relay.tar.gz" -C "$TMP"
 install -m 0755 "$(find "$TMP" -type f -name iroh-relay | head -1)" /usr/local/bin/iroh-relay
 rm -rf "$TMP"

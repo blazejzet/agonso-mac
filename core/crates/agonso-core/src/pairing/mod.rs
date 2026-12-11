@@ -4,7 +4,7 @@
 //!  host (new machine, shows code)          guest (controller, types code)
 //!  ──────────────────────────────          ──────────────────────────────
 //!  claim nameplate on rendezvous
-//!  display 482193-amber-tiger   ── user reads the code aloud / types it ──▶
+//!  display 482193-amber-tiger-maple   ── user reads the code aloud / types it ──▶
 //!  ── pake(msg_h) ──────────────── mailbox ─────────────────▶
 //!  ◀─────────────────────────────  mailbox ── pake(msg_g) ───
 //!            both derive the same key iff the codes match

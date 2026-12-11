@@ -21,6 +21,7 @@ hyper.workspace = true
 hyper-util.workspace = true
 iroh.workspace = true
 libc.workspace = true
+rustix.workspace = true
 portable-pty.workspace = true
 rand.workspace = true
 regex.workspace = true

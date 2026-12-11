@@ -291,6 +291,12 @@ pub struct UsageReport {
     /// `macos`, `ios` or `linux`.
     pub platform: String,
     pub version: String,
+    /// The circle's controller, as this machine knows it.
+    pub controller: String,
+    /// From the controller only: the ids of the circle's machines, so the
+    /// server can tell them from machines that merely know the circle's id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub members: Option<Vec<String>>,
     pub month: String,
     pub relay_tx: u64,
     pub relay_rx: u64,
@@ -773,6 +779,8 @@ mod tests {
             machine: key.public().to_string(),
             platform: "macos".into(),
             version: "0.6.7".into(),
+            controller: key.public().to_string(),
+            members: None,
             month: "2026-12".into(),
             relay_tx: 123_456_789,
             relay_rx: 98_765_432,

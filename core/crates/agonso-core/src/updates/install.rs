@@ -224,7 +224,9 @@ fn team_id(path: &Path) -> Option<String> {
         .map(String::from)
 }
 
-/// The new code is validly signed, and by the same team as the installed copy.
+/// The new code is validly signed: by this edition's developer team when it
+/// has one (whatever the installed copy is signed with: a copy that lost its
+/// signature must not accept anybody's), else by the installed copy's team.
 fn verify_signature(new: &Path, current: &Path) -> Result<()> {
     run_ok(
         "/usr/bin/codesign",
@@ -236,11 +238,14 @@ fn verify_signature(new: &Path, current: &Path) -> Result<()> {
         ],
     )
     .context("the downloaded update is not validly signed")?;
-    if let Some(team) = team_id(current) {
+    let expected = crate::edition::SIGNING_TEAM
+        .map(String::from)
+        .or_else(|| team_id(current));
+    if let Some(team) = expected {
         let new_team = team_id(new);
         ensure!(
             new_team.as_deref() == Some(team.as_str()),
-            "the update is signed by {} but this copy by team {team}",
+            "the update is signed by {} but team {team} is expected",
             new_team.as_deref().unwrap_or("no team")
         );
     }

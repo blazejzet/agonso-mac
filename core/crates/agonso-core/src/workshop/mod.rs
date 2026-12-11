@@ -47,6 +47,8 @@ use crate::{
 const SIGNING_CONTEXT: &str = "agonso/workshop-entry/v1";
 /// Directory (inside the workshop) holding every version of every file.
 pub const VERSIONS_DIR: &str = ".versions";
+/// How far ahead of the local version a remote entry may be.
+const MAX_VERSION_STEP: u64 = 100_000;
 /// Files larger than this are not synced in the prototype.
 pub const MAX_FILE_BYTES: u64 = 25 * 1024 * 1024;
 
@@ -414,13 +416,22 @@ impl Workshop {
         bytes: &[u8],
         trusted: bool,
     ) -> Result<()> {
+        // A version that is kept is never replaced: `x@v3` is what scripts pin,
+        // and another machine publishing its own "v3" later must not change
+        // what runs under that name.
         if let Some(kept) = state
             .manifest
             .versions
             .get(path)
             .and_then(|v| v.get(&entry.version))
-            && kept.rank() >= entry.rank()
         {
+            if kept.hash != entry.hash {
+                warn!(
+                    "workshop: {path} v{} from {} differs from the kept one; keeping ours",
+                    entry.version,
+                    entry.author.fmt_short()
+                );
+            }
             return Ok(());
         }
         let file = self.version_file(path, entry.version);
@@ -520,7 +531,7 @@ impl Workshop {
                 .manifest
                 .entries
                 .get(&rel)
-                .map(|e| e.version + 1)
+                .map(|e| e.version.saturating_add(1))
                 .unwrap_or(1);
             let entry = FileEntry::new_signed(
                 &self.inner.key,
@@ -564,7 +575,7 @@ impl Workshop {
                     String::new(),
                     0,
                     false,
-                    existing.version + 1,
+                    existing.version.saturating_add(1),
                     true,
                 );
                 state.manifest.entries.insert(path.clone(), tomb);
@@ -604,11 +615,22 @@ impl Workshop {
                 );
                 continue;
             }
-            let newer = state
-                .manifest
-                .entries
-                .get(path)
-                .is_none_or(|local| entry.rank() > local.rank());
+            let local = state.manifest.entries.get(path);
+            // Version numbers only ever grow by one. An entry far ahead (up to
+            // the largest number there is) would leave no version above it.
+            if entry.version
+                > local
+                    .map_or(0, |l| l.version)
+                    .saturating_add(MAX_VERSION_STEP)
+            {
+                warn!(
+                    "workshop: ignoring {path} v{} from {}: too far ahead",
+                    entry.version,
+                    entry.author.fmt_short()
+                );
+                continue;
+            }
+            let newer = local.is_none_or(|local| entry.rank() > local.rank());
             if !newer {
                 continue;
             }
@@ -637,12 +659,21 @@ impl Workshop {
                 {
                     continue;
                 }
+                // Kept versions are final (see `store_version`).
                 let kept = state
                     .manifest
                     .versions
                     .get(path)
-                    .and_then(|v| v.get(version))
-                    .is_some_and(|k| k.rank() >= entry.rank());
+                    .is_some_and(|v| v.contains_key(version));
+                let current = state
+                    .manifest
+                    .entries
+                    .get(path)
+                    .map_or(0, |e| e.version)
+                    .max(remote.entries.get(path).map_or(0, |e| e.version));
+                if *version > current.saturating_add(MAX_VERSION_STEP) {
+                    continue;
+                }
                 let fetching = actions.iter().any(|a| {
                     matches!(a, SyncAction::Fetch { path: p, entry: e }
                         if p == path && e.hash == entry.hash && e.version == *version)
