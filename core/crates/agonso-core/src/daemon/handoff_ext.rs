@@ -74,7 +74,11 @@ impl Daemon {
                 .await
                 .map_err(|_| anyhow!("the move timed out"))??;
             match response.into_result()? {
-                Response::HandoffDone(result) => result,
+                Response::HandoffDone(result) => {
+                    // The project name becomes a folder name when it is mounted.
+                    crate::services::validate_label(&result.project)?;
+                    result
+                }
                 other => bail!("unexpected response {other:?}"),
             }
         };

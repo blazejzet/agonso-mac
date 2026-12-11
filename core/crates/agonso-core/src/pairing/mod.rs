@@ -250,9 +250,10 @@ impl GuestPairing {
         .context("the joining machine failed to prove its identity")?;
         let request = JoinRequest {
             id: hello.addr.id,
-            name: hello.name,
-            platform: hello.platform,
-            version: hello.version,
+            // Shown in the confirmation prompt and written to the log.
+            name: crate::net::sanitize::clean_name(&hello.name),
+            platform: crate::net::sanitize::clean_line(&hello.platform, 32),
+            version: crate::net::sanitize::clean_line(&hello.version, 32),
             addr: hello.addr,
         };
         Ok(Self {

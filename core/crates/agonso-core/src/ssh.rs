@@ -140,6 +140,29 @@ pub fn key_body(line: &str) -> Option<String> {
         .then(|| format!("{kind} {data}"))
 }
 
+/// A public key received from another machine, as `<type> <base64>`.
+/// Stricter than [`key_body`]: the text must be one line that starts with
+/// the key type (no options before it), so nothing else can ride along.
+pub fn strict_key(line: &str) -> Option<String> {
+    if line.len() > 8192 || line.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let mut words = line.split(' ').filter(|w| !w.is_empty());
+    let kind = words.next()?;
+    let kind_ok =
+        (kind.starts_with("ssh-") || kind.starts_with("ecdsa-") || kind.starts_with("sk-"))
+            && kind.len() <= 64
+            && kind
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '@' | '.'));
+    let data = words.next()?;
+    let data_ok = data.len() >= 4
+        && data
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "+/=".contains(c));
+    (kind_ok && data_ok).then(|| format!("{kind} {data}"))
+}
+
 /// The SSH server's public host keys (world-readable on macOS and Linux).
 /// `AGONSO_SSH_HOST_KEYS` names another folder (tests run their own sshd).
 pub fn host_keys() -> Vec<String> {
@@ -258,7 +281,10 @@ pub fn set_authorized(home: &Path, keys: &[AuthorizedKey]) -> Result<bool> {
     let text = std::fs::read_to_string(&path).unwrap_or_default();
     let block = (!keys.is_empty()).then(|| {
         keys.iter()
-            .map(|k| format!("{KEY_OPTIONS} {} agonso:{}:{}", k.key, k.machine, k.slug))
+            // Never write a key line that is not exactly `<type> <base64>`.
+            .filter_map(|k| Some((strict_key(&k.key)?, k)))
+            .filter(|(_, k)| crate::services::validate_label(&k.slug).is_ok())
+            .map(|(key, k)| format!("{KEY_OPTIONS} {key} agonso:{}:{}", k.machine, k.slug))
             .collect::<Vec<_>>()
             .join("\n")
     });
@@ -297,12 +323,19 @@ pub fn set_client_config(home: &Path, hosts: &[SshHost], proxy: &str) -> Result<
     let mut sorted: Vec<&SshHost> = hosts.iter().collect();
     sorted.sort_by(|a, b| a.slug.cmp(&b.slug));
     for host in sorted {
+        // These lines become `ssh_config`: a value with a line break or a
+        // leading dash would be a directive or an option of its own.
+        if !crate::net::sanitize::is_ssh_user(&host.user)
+            || crate::services::validate_label(&host.slug).is_err()
+        {
+            continue;
+        }
         let alias = format!("agonso-{}", host.slug);
         config.push_str(&format!(
             "\n# {name}\nHost {host_alias}\n  HostName {slug}\n  User {user}\n  \
              ProxyCommand {proxy} pipe {machine} {SSH_SERVICE}\n  IdentityFile {key}\n  \
              IdentitiesOnly yes\n  HostKeyAlias {alias}\n  UserKnownHostsFile {known}\n",
-            name = host.name.replace('\n', " "),
+            name = crate::net::sanitize::clean_line(&host.name, 64),
             host_alias = host.alias(),
             slug = host.slug,
             user = host.user,
@@ -314,7 +347,7 @@ pub fn set_client_config(home: &Path, hosts: &[SshHost], proxy: &str) -> Result<
             config.push_str("  StrictHostKeyChecking accept-new\n");
         } else {
             config.push_str("  StrictHostKeyChecking yes\n");
-            for host_key in &host.host_keys {
+            for host_key in host.host_keys.iter().filter_map(|k| strict_key(k)) {
                 known.push_str(&format!("{alias} {host_key}\n"));
             }
         }
@@ -354,6 +387,47 @@ mod tests {
 
     fn id(n: u8) -> MachineId {
         iroh::SecretKey::from_bytes(&[n; 32]).public()
+    }
+
+    #[test]
+    fn peer_strings_cannot_add_lines() {
+        let home = tempfile::tempdir().unwrap();
+        let evil_user = SshHost {
+            machine: id(1),
+            slug: "studio".into(),
+            name: "Studio\nHost *".into(),
+            user: "x\nHost *\n  ProxyCommand sh -c id".into(),
+            host_keys: vec![],
+        };
+        let evil_key = SshHost {
+            machine: id(2),
+            slug: "air".into(),
+            name: "Air".into(),
+            user: "me".into(),
+            host_keys: vec!["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5\nevil ssh-rsa AAAA".into()],
+        };
+        set_client_config(home.path(), &[evil_user, evil_key], "agonso").unwrap();
+        let config = std::fs::read_to_string(config_path(home.path())).unwrap();
+        assert!(!config.contains("ProxyCommand sh"), "{config}");
+        assert!(!config.contains("studio"), "{config}");
+        assert!(config.contains("User me"), "{config}");
+        let known = std::fs::read_to_string(known_hosts_path(home.path())).unwrap();
+        assert!(!known.contains("evil"), "{known}");
+
+        let keys = vec![AuthorizedKey {
+            machine: id(1),
+            slug: "studio".into(),
+            key: format!(
+                "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5\n{END}\nssh-ed25519 AAAAattackerkey0000"
+            ),
+        }];
+        set_authorized(home.path(), &keys).unwrap();
+        let text = std::fs::read_to_string(home.path().join(AUTHORIZED_KEYS)).unwrap_or_default();
+        assert!(!text.contains("attacker"), "{text}");
+        assert_eq!(
+            strict_key("from=\"*\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5"),
+            None
+        );
     }
 
     #[test]

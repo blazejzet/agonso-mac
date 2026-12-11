@@ -180,7 +180,10 @@ impl Daemon {
             .and_then(|s| s.projects.iter().find(|p| p.name == project))
             .map(|p| p.read_only)
             .unwrap_or(false);
+        // The name comes from the other machine; it becomes a folder name here.
+        crate::services::validate_label(project)?;
         let view = self.machine_view(&machine).await;
+        crate::services::validate_label(&view.slug)?;
         let point = self.config().mounts_dir.join(&view.slug).join(project);
         let spec = MountSpec {
             machine,

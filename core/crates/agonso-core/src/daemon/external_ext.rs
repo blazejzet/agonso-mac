@@ -130,8 +130,11 @@ impl Daemon {
             match reply {
                 Ok(Ok(Response::External {
                     shared: true,
-                    sessions,
-                })) => Some((peer, sessions)),
+                    mut sessions,
+                })) => {
+                    crate::net::sanitize::sanitize_external(&mut sessions);
+                    Some((peer, sessions))
+                }
                 Ok(Ok(_)) => None,
                 Ok(Err(err)) => {
                     debug!("external sessions of {}: {err:#}", peer.fmt_short());
@@ -217,7 +220,7 @@ impl Daemon {
                 .await?
                 .into_result()?
             {
-                Response::AgentStarted(info) => info,
+                Response::AgentStarted(info) => crate::net::sanitize::checked_session(info)?,
                 other => bail!("unexpected response {other:?}"),
             }
         };

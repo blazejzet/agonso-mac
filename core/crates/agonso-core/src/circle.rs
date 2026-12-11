@@ -141,6 +141,13 @@ impl CircleLog {
             !matches!(op, Op::Genesis { .. }),
             "genesis can only be the first entry"
         );
+        if let Op::AddMember { name, .. } | Op::RenameMember { name, .. } = &op {
+            ensure!(
+                crate::net::sanitize::is_valid_name(name),
+                "a machine name is one line of at most {} characters",
+                crate::net::sanitize::MAX_NAME
+            );
+        }
         let last = self.entries.last().expect("verified log is non-empty");
         let entry = Entry {
             seq: last.entry.seq + 1,
@@ -179,9 +186,12 @@ impl CircleLog {
         );
         first.verify_signature()?;
 
+        // Names are shown, logged and put into file names and agent context:
+        // whatever the log holds, the state only ever has clean one-liners.
+        let clean = crate::net::sanitize::clean_name;
         let mut state = CircleState {
             circle_id: circle_id.clone(),
-            name: name.clone(),
+            name: clean(name),
             controller: *controller,
             members: BTreeMap::new(),
         };
@@ -189,7 +199,7 @@ impl CircleLog {
             *controller,
             Member {
                 id: *controller,
-                name: controller_name.clone(),
+                name: clean(controller_name),
                 added_at: first.entry.ts,
             },
         );
@@ -216,7 +226,7 @@ impl CircleLog {
                         *id,
                         Member {
                             id: *id,
-                            name: name.clone(),
+                            name: clean(name),
                             added_at: signed.entry.ts,
                         },
                     );
@@ -227,7 +237,7 @@ impl CircleLog {
                 }
                 Op::RenameMember { id, name } => {
                     if let Some(member) = state.members.get_mut(id) {
-                        member.name = name.clone();
+                        member.name = clean(name);
                     }
                 }
             }
@@ -271,6 +281,33 @@ impl CircleLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_are_one_clean_line() {
+        let key = iroh::SecretKey::from_bytes(&[7; 32]);
+        let mut log = CircleLog::genesis(&key, "Home", "Laptop").unwrap();
+        let other = iroh::SecretKey::from_bytes(&[8; 32]).public();
+        let bad = Op::AddMember {
+            id: other,
+            name: "Mac\n[app] forged".into(),
+        };
+        assert!(log.append(&key, bad).is_err());
+        let long = Op::AddMember {
+            id: other,
+            name: "x".repeat(65),
+        };
+        assert!(log.append(&key, long).is_err());
+        let state = log
+            .append(
+                &key,
+                Op::AddMember {
+                    id: other,
+                    name: "Mac Studio".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(state.members[&other].name, "Mac Studio");
+    }
 
     #[test]
     fn genesis_add_remove_and_merge() {

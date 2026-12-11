@@ -2,6 +2,7 @@
 
 pub mod node;
 pub mod protocol;
+pub mod sanitize;
 pub mod throttle;
 
 pub use node::Node;

@@ -17,7 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use nfsserve::{
     nfs::{
@@ -828,6 +828,29 @@ pub struct MountManager {
     active: Arc<tokio::sync::Mutex<BTreeMap<String, Active>>>,
 }
 
+/// A mount point must be `<root>/<machine>/<project>`: below the root by
+/// plain name components only. `Path::starts_with` alone is lexical, so
+/// `<root>/x/../../.config/git` would pass it.
+fn check_mount_point(root: &Path, point: &Path) -> Result<()> {
+    use std::path::Component;
+    let rel = point
+        .strip_prefix(root)
+        .map_err(|_| anyhow!("mount points live under {}", root.display()))?;
+    let parts: Vec<Component> = rel.components().collect();
+    let plain = parts.iter().all(|c| match c {
+        Component::Normal(name) => !name.to_string_lossy().starts_with('.'),
+        _ => false,
+    });
+    if parts.len() != 2 || !plain {
+        bail!(
+            "{} is not a mount point under {}",
+            point.display(),
+            root.display()
+        );
+    }
+    Ok(())
+}
+
 impl MountManager {
     pub fn new(root: PathBuf, state: PathBuf) -> Self {
         Self {
@@ -910,11 +933,15 @@ impl MountManager {
             return Ok(existing.spec.clone());
         }
         let point = PathBuf::from(&spec.mount_point);
-        if !point.starts_with(&self.root) {
-            bail!("mount points live under {}", self.root.display());
-        }
+        check_mount_point(&self.root, &point)?;
         unmount_path(&point).await; // a leftover from a crash
         std::fs::create_dir_all(&point).with_context(|| format!("creating {}", point.display()))?;
+        // Again after creating it: a symlink on the way must not lead outside.
+        let resolved = std::fs::canonicalize(&point)?;
+        let root = std::fs::canonicalize(&self.root)?;
+        if !resolved.starts_with(&root) {
+            bail!("mount points live under {}", self.root.display());
+        }
         if std::fs::read_dir(&point)?.next().is_some() {
             bail!("{} is not empty", point.display());
         }
@@ -1082,6 +1109,21 @@ mod tests {
     impl FsTransport for LocalTransport {
         async fn call(&self, op: FsOp, data: Vec<u8>) -> Result<(FsReply, Vec<u8>)> {
             Ok(super::super::fs::serve(&self.0, false, &op, &data))
+        }
+    }
+
+    #[test]
+    fn mount_points_are_two_plain_names_below_the_root() {
+        let root = Path::new("/Users/me/Agonso/Mounts");
+        assert!(check_mount_point(root, &root.join("studio").join("web")).is_ok());
+        for bad in [
+            root.join("studio").join("../../../.config/git"),
+            root.join("studio"),
+            root.join("studio").join("a").join("b"),
+            root.join("studio").join(".ssh"),
+            PathBuf::from("/Users/me/.config/git"),
+        ] {
+            assert!(check_mount_point(root, &bad).is_err(), "{}", bad.display());
         }
     }
 

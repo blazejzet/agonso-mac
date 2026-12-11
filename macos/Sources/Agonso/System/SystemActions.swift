@@ -58,6 +58,11 @@ enum SystemActions {
 
     /// Runs `command` (a complete shell command line) in a new Terminal.app window.
     static func runInTerminal(_ command: String) throws {
+        // Terminal types the text into a shell: a control character (kill-line,
+        // newline, escape) would act before any quoting is read.
+        guard !command.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }) else {
+            throw TerminalError("The command contains control characters and was not run.")
+        }
         let escaped = command
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")

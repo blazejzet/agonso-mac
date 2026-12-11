@@ -618,7 +618,12 @@ final class AppModel {
     /// The by-name proxy URL of a web service, if the proxy is enabled.
     func browserURL(for service: ServiceInfo, on machine: Machine) -> URL? {
         guard service.serviceProtocol.isWeb, proxyPort != 0 else { return nil }
-        return URL(string: "http://\(service.name).\(machine.slug).localhost:\(proxyPort)/")
+        // Names come from other machines: only DNS labels may become a host name.
+        let host = "\(service.name).\(machine.slug).localhost"
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyz0123456789-.")
+        guard host.unicodeScalars.allSatisfy(allowed.contains), !host.contains("..") else { return nil }
+        guard let url = URL(string: "http://\(host):\(proxyPort)/"), url.host == host else { return nil }
+        return url
     }
 
     /// The active forward for a remote service, if any.

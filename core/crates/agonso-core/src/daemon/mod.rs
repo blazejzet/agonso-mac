@@ -808,7 +808,7 @@ impl Daemon {
                         &self.key,
                         Op::AddMember {
                             id: request.id,
-                            name: request.name.clone(),
+                            name: distinct_name(&state, &request.id, &request.name),
                         },
                     )?;
                 }
@@ -1284,7 +1284,12 @@ impl Daemon {
         )
         .await;
         let status = match result {
-            Ok(Ok(Response::Status(status))) => *status,
+            Ok(Ok(Response::Status(status))) => {
+                // Authenticated is not trusted: clean everything before it is stored.
+                let mut status = *status;
+                status.sanitize();
+                status
+            }
             Ok(Ok(other)) => {
                 return self.mark_offline(peer, format!("unexpected response {other:?}"));
             }
@@ -1300,7 +1305,10 @@ impl Daemon {
         let digest = status.workshop_digest.clone();
         let peer_has_workshop = status.device_kind != "mobile";
         let remote_len = status.circle_head.0;
-        self.node.remember_addr(status.addr.clone()).await;
+        // A machine may only tell us where *it* is, not where others are.
+        if status.addr.id == peer {
+            self.node.remember_addr(status.addr.clone()).await;
+        }
         {
             let mut peers = self.peers.write().unwrap();
             let view = peers.entry(peer).or_default();
@@ -1660,7 +1668,7 @@ impl Daemon {
                 .request(machine, &Request::AgentStart(start))
                 .await?
             {
-                Response::AgentStarted(info) => info,
+                Response::AgentStarted(info) => crate::net::sanitize::checked_session(info)?,
                 other => bail!("unexpected response {other:?}"),
             }
         };
@@ -1913,9 +1921,26 @@ impl Daemon {
     /// The circle's controller renames members through the log.
     pub fn rename_member(&self, machine: &str, name: &str) -> Result<()> {
         let id = self.resolve_machine(machine)?;
+        let name = crate::net::sanitize::clean_line(name, crate::net::sanitize::MAX_NAME);
+        let name = name.as_str();
+        ensure!(!name.is_empty(), "a machine needs a name");
         {
             let mut circle = self.circle.write().unwrap();
             let log = circle.as_mut().ok_or_else(|| anyhow!("no circle"))?;
+            let state = log.verify()?;
+            let current = state.members.get(&id).map(|m| m.name.as_str());
+            if current == Some(name) {
+                return Ok(()); // nothing to record
+            }
+            // Machines are addressed by name and slug: two must not share one.
+            let slug = slugify(name);
+            if let Some(other) = state
+                .members
+                .values()
+                .find(|m| m.id != id && (m.name == name || slugify(&m.name) == slug))
+            {
+                bail!("another machine is already called {}", other.name);
+            }
             log.append(
                 &self.key,
                 Op::RenameMember {
@@ -2178,4 +2203,29 @@ mod settings_tests {
             serde_json::from_value(serde_json::json!({"vscode_extension_auto": false})).unwrap();
         assert_eq!(patch.vscode_extension_auto, Some(false));
     }
+}
+
+/// The name a joining machine gets: its own, made distinct from the members'
+/// names and slugs (`Mac`, `Mac 2`, …), because machines are addressed by them.
+fn distinct_name(state: &crate::circle::CircleState, id: &MachineId, wanted: &str) -> String {
+    let base = crate::net::sanitize::clean_line(wanted, crate::net::sanitize::MAX_NAME - 4);
+    let base = if base.is_empty() {
+        "machine".to_string()
+    } else {
+        base
+    };
+    let taken = |name: &str| {
+        let slug = slugify(name);
+        state
+            .members
+            .values()
+            .any(|m| m.id != *id && (m.name == name || slugify(&m.name) == slug))
+    };
+    if !taken(&base) {
+        return base;
+    }
+    (2..)
+        .map(|n| format!("{base} {n}"))
+        .find(|name| !taken(name))
+        .expect("an unbounded range")
 }
