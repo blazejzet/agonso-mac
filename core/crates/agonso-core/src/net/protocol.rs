@@ -63,7 +63,12 @@ pub enum Request {
     /// Ask the controller to record a new name for the requesting machine. → `Ok`
     RenameSelf { name: String },
     /// Approve a workshop file on the responder (controller or allowed approvers only). → `Ok`
-    WorkshopApprove { path: String },
+    /// `hash`: the content the approver read (required; older senders omit it).
+    WorkshopApprove {
+        path: String,
+        #[serde(default)]
+        hash: Option<String>,
+    },
     /// A file operation on one of your shared projects (see
     /// [`crate::projects::fs`]). Raw payload bytes may follow. → [`Response::Fs`]
     Fs { project: String, op: FsOp },
@@ -224,6 +229,9 @@ pub struct PendingApproval {
     pub author: crate::MachineId,
     pub version: u64,
     pub size: u64,
+    /// SHA-256 of the waiting content (older senders: empty).
+    #[serde(default)]
+    pub hash: String,
 }
 
 pub async fn write_frame<W: AsyncWrite + Unpin, T: Serialize>(

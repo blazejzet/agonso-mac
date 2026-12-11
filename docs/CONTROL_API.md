@@ -46,7 +46,7 @@ can be referred to by name, slug, full id, id prefix (≥ 6 chars) or `self`.
 | POST | `/v1/ssh/share` | `{on}` → `SshView` (share SSH automatically, or stop) |
 | GET (WebSocket) | `/v1/tunnel/{machine}/{service}` | raw bytes to a service as binary frames (`agonso pipe`) |
 | GET | `/v1/workshop` | → `WorkshopView` (entries with trust/approval, blocked files) |
-| POST | `/v1/workshop/approve` | `{path}` → `WorkshopView` |
+| POST | `/v1/workshop/approve` | `{path, hash?}` → `WorkshopView` |
 | POST | `/v1/workshop/sync` | scan + sync now → `WorkshopView` |
 | GET | `/v1/workshop/history?path=` | → `[HistoryEntry {id, saved_at, label, size}]` |
 | POST | `/v1/workshop/restore` | `{path, id}` — put an earlier version back (syncs as a new version) |
@@ -97,6 +97,14 @@ of about two minutes; a refusal or no answer is an error):
 After a refusal further questions are declined for 30 seconds. On a Mac
 nobody sits at, set `"confirm_on_screen": false` in `config.json` by hand; no
 request can change that setting.
+
+An approval is for one content, not for a path: `POST /v1/workshop/approve`
+and `POST /v1/approvals` take `hash` (from `EntryView`, `ApprovalItem` or
+the `FileContent` that was read) and fail when the file has changed since.
+Without `hash` the daemon uses the content it knows when the request arrives,
+before it asks on screen. Between machines the hash is required.
+`remote_approvers` is stored as machine ids: names and slugs are accepted
+when it is set and resolved once.
 
 `POST /v1/projects/share` refuses folders that are not projects: the home
 folder and what is above it, its hidden folders and `Library`, system folders

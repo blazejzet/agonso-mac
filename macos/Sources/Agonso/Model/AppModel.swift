@@ -669,7 +669,7 @@ final class AppModel {
     // MARK: Workshop
 
     func approve(_ entry: WorkshopEntry) async {
-        await perform("approve-\(entry.path)") { self.apply(workshop: try await $0.approveWorkshopFile(entry.path)) }
+        await perform("approve-\(entry.path)") { self.apply(workshop: try await $0.approveWorkshopFile(entry.path, hash: entry.hash)) }
     }
 
     func syncWorkshop() async {
@@ -699,10 +699,11 @@ final class AppModel {
         }
     }
 
-    /// Approve a file waiting anywhere in the circle.
-    func approve(_ item: ApprovalItem) async {
+    /// Approve a file waiting anywhere in the circle: exactly the content that was read
+    /// (`reviewed`), or the one listed.
+    func approve(_ item: ApprovalItem, reviewed: FileContent? = nil) async {
         await perform("approve-\(item.id)") { api in
-            self.approvals = try await api.approve(path: item.path, on: item.machine.id)
+            self.approvals = try await api.approve(path: item.path, hash: reviewed?.hash ?? item.hash, on: item.machine.id)
         }
     }
 

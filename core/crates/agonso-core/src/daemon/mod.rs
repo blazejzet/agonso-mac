@@ -990,8 +990,8 @@ impl Daemon {
                 };
                 write_frame(&mut send, &Response::Manifest(manifest)).await?;
             }
-            Request::WorkshopApprove { path } => {
-                let response = match self.approve_for_peer(peer, &path) {
+            Request::WorkshopApprove { path, hash } => {
+                let response = match self.approve_for_peer(peer, &path, hash.as_deref()) {
                     Ok(()) => Response::Ok,
                     Err(err) => Response::error(err),
                 };
@@ -1411,6 +1411,7 @@ impl Daemon {
             return;
         }
         loop {
+            self.migrate_approvers();
             self.workshop
                 .set_auto_approve(self.config().workshop_auto_approve);
             let workshop = self.workshop.clone();
@@ -1501,8 +1502,8 @@ impl Daemon {
         }
     }
 
-    pub fn workshop_approve(&self, path: &str) -> Result<()> {
-        self.workshop.approve(path).map(|_| ())
+    pub fn workshop_approve(&self, path: &str, hash: Option<&str>) -> Result<()> {
+        self.workshop.approve(path, hash).map(|_| ())
     }
 
     /// Scan now and sync with every online peer.
@@ -1769,7 +1770,11 @@ impl Daemon {
 
     // ───────────────────────────── config ─────────────────────────────
 
-    pub fn patch_config(&self, patch: ConfigPatch) -> Result<Config> {
+    pub fn patch_config(&self, mut patch: ConfigPatch) -> Result<Config> {
+        // Before the configuration is locked: resolving reads it.
+        if let Some(approvers) = &patch.remote_approvers {
+            patch.remote_approvers = Some(self.approver_ids(approvers)?);
+        }
         let renamed = patch.machine_name.as_ref().map(|n| n.trim().to_string());
         let vscode_auto_before = self.config().vscode_extension_auto;
         let updated = {

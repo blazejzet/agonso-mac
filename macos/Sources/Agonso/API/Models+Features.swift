@@ -235,6 +235,8 @@ struct ApprovalItem: Codable, Sendable, Hashable, Identifiable {
     var authorName: String
     var version: UInt64
     var size: UInt64
+    /// SHA-256 of the waiting content (`nil` from older daemons).
+    var hash: String?
     /// This Mac may approve it (always for itself; for others when they accept approvals from us).
     var canApprove: Bool
 
@@ -251,6 +253,8 @@ struct ApproveOnRequest: Encodable, Sendable {
     /// Machine name/id; `nil` means this machine.
     var machine: String?
     var path: String
+    /// The content being approved: what was read, not whatever is there by now.
+    var hash: String?
 }
 
 /// Response of `GET /v1/approvals/content` (Rust `FileContent`).
@@ -258,4 +262,6 @@ struct FileContent: Codable, Sendable, Hashable {
     var path: String
     var text: String
     var truncated: Bool
+    /// SHA-256 of the whole file this text was read from.
+    var hash: String?
 }

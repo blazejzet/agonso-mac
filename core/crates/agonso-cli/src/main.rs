@@ -930,7 +930,14 @@ async fn run(cli: Cli) -> Result<()> {
             let view: ApprovalsView = match approve {
                 Some(path) => {
                     client
-                        .post("/v1/approvals", &ApproveOnRequest { machine: on, path })
+                        .post(
+                            "/v1/approvals",
+                            &ApproveOnRequest {
+                                machine: on,
+                                path,
+                                hash: None,
+                            },
+                        )
                         .await?
                 }
                 None => client.get("/v1/approvals").await?,
@@ -1204,7 +1211,10 @@ async fn workshop(
             let _: WorkshopView = client
                 .post(
                     "/v1/workshop/approve",
-                    &ApproveRequest { path: path.clone() },
+                    &ApproveRequest {
+                        path: path.clone(),
+                        hash: None,
+                    },
                 )
                 .await?;
             println!("approved {path}");

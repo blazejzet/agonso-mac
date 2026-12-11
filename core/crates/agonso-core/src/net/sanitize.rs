@@ -229,6 +229,8 @@ pub fn sanitize_attention(attention: &mut Attention) {
 
 fn valid_approval(approval: &PendingApproval) -> bool {
     crate::workshop::validate_path(&approval.path).is_ok()
+        && approval.hash.len() <= 64
+        && approval.hash.chars().all(|c| c.is_ascii_hexdigit())
         && !approval
             .path
             .chars()

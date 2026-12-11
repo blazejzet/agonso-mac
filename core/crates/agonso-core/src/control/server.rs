@@ -474,6 +474,13 @@ async fn workshop_approve(
     State(d): State<AppState>,
     Json(body): Json<ApproveRequest>,
 ) -> ApiResult<WorkshopView> {
+    // Fixed before the question is shown: the answer is about this content.
+    let hash = match body.hash.clone() {
+        Some(hash) => hash,
+        None => d
+            .waiting_hash(None, &body.path)?
+            .ok_or_else(|| anyhow::anyhow!("no workshop file {}", body.path))?,
+    };
     d.confirm_on_screen(
         "Let a workshop script run on this Mac?",
         &format!(
@@ -483,7 +490,7 @@ async fn workshop_approve(
         ),
     )
     .await?;
-    d.workshop_approve(&body.path)?;
+    d.workshop_approve(&body.path, Some(&hash))?;
     Ok(Json(d.workshop_view().await))
 }
 
@@ -543,6 +550,11 @@ async fn approve_on(
     State(d): State<AppState>,
     Json(body): Json<ApproveOnRequest>,
 ) -> ApiResult<ApprovalsView> {
+    // Fixed before the question is shown: the answer is about this content.
+    let hash = match body.hash.clone() {
+        Some(hash) => Some(hash),
+        None => d.waiting_hash(body.machine.as_deref(), &body.path)?,
+    };
     let place = match body.machine.as_deref() {
         Some(machine) => format!("on \"{machine}\""),
         None => "on this Mac".to_string(),
@@ -556,7 +568,8 @@ async fn approve_on(
         ),
     )
     .await?;
-    d.approve_on(body.machine.as_deref(), &body.path).await?;
+    d.approve_on(body.machine.as_deref(), &body.path, hash.as_deref())
+        .await?;
     Ok(Json(d.approvals_view().await))
 }
 

@@ -234,6 +234,10 @@ pub struct WorkshopEntryView {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApproveRequest {
     pub path: String,
+    /// The content being approved (`EntryView::hash`); default: the content
+    /// there when the request arrives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -592,6 +596,9 @@ pub struct ApprovalItem {
     pub author_name: String,
     pub version: u64,
     pub size: u64,
+    /// SHA-256 of the waiting content; send it back when approving.
+    #[serde(default)]
+    pub hash: String,
     /// Whether this machine may approve it (always for itself; for other
     /// machines when they accept approvals from us).
     pub can_approve: bool,
@@ -608,6 +615,11 @@ pub struct ApproveOnRequest {
     #[serde(default)]
     pub machine: Option<String>,
     pub path: String,
+    /// The content being approved (`ApprovalItem::hash` or
+    /// `FileContent::hash`); default: the content listed when the request
+    /// arrives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -615,6 +627,9 @@ pub struct FileContent {
     pub path: String,
     pub text: String,
     pub truncated: bool,
+    /// SHA-256 of the whole file the text was read from.
+    #[serde(default)]
+    pub hash: String,
 }
 
 // ───────────────────────────── projects ─────────────────────────────

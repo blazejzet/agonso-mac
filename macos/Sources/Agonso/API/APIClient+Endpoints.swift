@@ -154,8 +154,8 @@ extension APIClient {
 
     func workshop() async throws -> WorkshopSnapshot { try await get("/v1/workshop") }
 
-    func approveWorkshopFile(_ path: String) async throws -> WorkshopSnapshot {
-        try await asking.post("/v1/workshop/approve", body: ApproveRequest(path: path))
+    func approveWorkshopFile(_ path: String, hash: String?) async throws -> WorkshopSnapshot {
+        try await asking.post("/v1/workshop/approve", body: ApproveRequest(path: path, hash: hash))
     }
 
     func syncWorkshop() async throws -> WorkshopSnapshot { try await post("/v1/workshop/sync") }
@@ -179,8 +179,8 @@ extension APIClient {
     func approvals() async throws -> ApprovalsSnapshot { try await get("/v1/approvals") }
 
     /// Approve a file on a machine (this Mac or one that accepts approvals from it).
-    func approve(path: String, on machine: MachineID) async throws -> ApprovalsSnapshot {
-        try await asking.post("/v1/approvals", body: ApproveOnRequest(machine: machine, path: path))
+    func approve(path: String, hash: String?, on machine: MachineID) async throws -> ApprovalsSnapshot {
+        try await asking.post("/v1/approvals", body: ApproveOnRequest(machine: machine, path: path, hash: hash))
     }
 
     /// Text of a waiting file, for a preview before approving.

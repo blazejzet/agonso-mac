@@ -173,7 +173,7 @@ private struct ApprovalPreview: View {
                 if item.canApprove {
                     HStack {
                         Spacer()
-                        Button("Approve") { Task { await model.approve(item) } }
+                        Button("Approve") { Task { await model.approve(item, reviewed: content) } }
                             .dsButton(.primary, size: .regular)
                             .busyOverlay(model.isBusy("approve-\(item.id)"))
                     }

@@ -349,6 +349,8 @@ struct WorkshopEntry: Codable, Sendable, Hashable, Identifiable {
     var path: String
     var size: UInt64
     var version: UInt64
+    /// SHA-256 of the content (`nil` from older daemons).
+    var hash: String?
     var author: MachineID
     var authorName: String
     var exec: Bool
@@ -632,7 +634,11 @@ struct ForwardRequest: Encodable, Sendable {
 }
 
 /// `POST /v1/workshop/approve`.
-struct ApproveRequest: Encodable, Sendable { var path: String }
+struct ApproveRequest: Encodable, Sendable {
+    var path: String
+    /// The content being approved.
+    var hash: String?
+}
 
 /// `POST /v1/agents`.
 struct StartAgentRequest: Encodable, Sendable {

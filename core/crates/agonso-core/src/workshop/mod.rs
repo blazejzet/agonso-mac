@@ -252,6 +252,9 @@ pub struct EntryView {
     pub path: String,
     pub size: u64,
     pub version: u64,
+    /// SHA-256 of the content; an approval names it.
+    #[serde(default)]
+    pub hash: String,
     pub author: MachineId,
     pub exec: bool,
     pub updated: u64,
@@ -374,7 +377,7 @@ impl Workshop {
         self.inner.auto_approve.store(on, Ordering::Relaxed);
         if on {
             for entry in waiting {
-                match self.approve(&entry.path) {
+                match self.approve(&entry.path, Some(&entry.hash)) {
                     Ok(_) => info!("workshop: {} approved automatically", entry.path),
                     Err(err) => warn!("workshop: could not approve {}: {err:#}", entry.path),
                 }
@@ -776,8 +779,11 @@ impl Workshop {
         Ok(bytes)
     }
 
-    /// Approve the current content of `path` (restores the executable bit).
-    pub fn approve(&self, path: &str) -> Result<EntryView> {
+    /// Approve the content of `path` (restores the executable bit). With
+    /// `reviewed` (the hash of what the approver read) only that content is
+    /// approved: a file replaced in the meantime is refused, not approved
+    /// unseen.
+    pub fn approve(&self, path: &str, reviewed: Option<&str>) -> Result<EntryView> {
         validate_path(path)?;
         let entry = {
             let state = self.inner.state.lock().unwrap();
@@ -789,6 +795,12 @@ impl Workshop {
                 .cloned()
                 .ok_or_else(|| anyhow!("no workshop file {path}"))?
         };
+        if let Some(reviewed) = reviewed {
+            ensure!(
+                reviewed.eq_ignore_ascii_case(&entry.hash),
+                "{path} has changed since it was read; read the new version before approving it"
+            );
+        }
         self.inner
             .approvals
             .lock()
@@ -845,6 +857,7 @@ impl Workshop {
                     path: path.clone(),
                     size: e.size,
                     version: e.version,
+                    hash: e.hash.clone(),
                     author: e.author,
                     exec: e.exec,
                     updated: e.ts,
@@ -1056,7 +1069,11 @@ mod tests {
             &std::fs::metadata(b.dir().join("tools/hello.sh")).unwrap()
         ));
         assert_eq!(b.scan().unwrap(), 0, "received files are not local changes");
-        b.approve("tools/hello.sh").unwrap();
+        // Only the content that was read can be approved.
+        assert!(b.approve("tools/hello.sh", Some("00ff")).is_err());
+        assert!(b.list()[0].needs_approval);
+        let read = b.list()[0].hash.clone();
+        b.approve("tools/hello.sh", Some(&read)).unwrap();
         assert!(is_exec(
             &std::fs::metadata(b.dir().join("tools/hello.sh")).unwrap()
         ));

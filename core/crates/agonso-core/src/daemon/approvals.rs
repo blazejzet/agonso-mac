@@ -13,7 +13,6 @@ use crate::{
     MachineId,
     control::types::{ApprovalItem, ApprovalsView, FileContent},
     net::{Request, Response, protocol::PendingApproval},
-    util::slugify,
     workshop::MAX_FILE_BYTES,
 };
 
@@ -31,6 +30,7 @@ impl Daemon {
                 author: e.author,
                 version: e.version,
                 size: e.size,
+                hash: e.hash,
             })
             .collect()
     }
@@ -39,25 +39,83 @@ impl Daemon {
         if self.circle_state().is_some_and(|s| s.controller == *peer) {
             return true;
         }
-        let name = self.machine_name(peer);
+        // By machine id only: names can be given to another machine later.
         let id = peer.to_string();
-        self.config().remote_approvers.iter().any(|entry| {
-            let entry = entry.trim().to_lowercase();
-            entry == id
-                || entry == name.to_lowercase()
-                || entry == slugify(&name)
-                || (entry.len() >= 6 && id.starts_with(&entry))
-        })
+        self.is_member(peer)
+            && self
+                .config()
+                .remote_approvers
+                .iter()
+                .any(|entry| entry.trim().eq_ignore_ascii_case(&id))
     }
 
-    pub(super) fn approve_for_peer(&self, peer: MachineId, path: &str) -> Result<()> {
+    /// `remote_approvers` as machine ids. Names and slugs are accepted when
+    /// the list is set and resolved once, against the circle as it is then.
+    pub(super) fn approver_ids(&self, entries: &[String]) -> Result<Vec<String>> {
+        let mut ids = Vec::new();
+        for entry in entries.iter().map(|e| e.trim()).filter(|e| !e.is_empty()) {
+            let id = self.resolve_machine(entry)?;
+            ensure!(
+                id != self.id(),
+                "this machine approves its own files anyway"
+            );
+            let id = id.to_string();
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        Ok(ids)
+    }
+
+    /// Lists written by earlier versions (or by hand) hold names: store the
+    /// ids of the machines they name now. Entries that name no member of the
+    /// circle matched nothing and are dropped.
+    pub(super) fn migrate_approvers(&self) {
+        let current = self.config().remote_approvers;
+        if current.is_empty() || self.circle_state().is_none() {
+            return;
+        }
+        let mut next: Vec<String> = Vec::new();
+        for entry in &current {
+            match self.resolve_machine(entry) {
+                Ok(id) if id != self.id() && !next.contains(&id.to_string()) => {
+                    next.push(id.to_string())
+                }
+                Ok(_) => {}
+                Err(_) => tracing::warn!("remote approver '{entry}' is not in the circle; removed"),
+            }
+        }
+        if next == current {
+            return;
+        }
+        match self.patch_config(crate::control::types::ConfigPatch {
+            remote_approvers: Some(next),
+            ..Default::default()
+        }) {
+            Ok(_) => tracing::info!("remote approvers are now stored by machine id"),
+            Err(err) => tracing::warn!("could not store remote approvers by id: {err:#}"),
+        }
+    }
+
+    pub(super) fn approve_for_peer(
+        &self,
+        peer: MachineId,
+        path: &str,
+        hash: Option<&str>,
+    ) -> Result<()> {
         ensure!(
             self.accepts_approvals_from(&peer),
             "{} does not accept workshop approvals from {}",
             self.config().machine_name,
             self.machine_name(&peer)
         );
-        self.workshop.approve(path)?;
+        let hash = hash.filter(|h| !h.is_empty()).ok_or_else(|| {
+            anyhow!(
+                "the approval does not say which content it is for; update Agonso on {}",
+                self.machine_name(&peer)
+            )
+        })?;
+        self.workshop.approve(path, Some(hash))?;
         tracing::info!(
             "workshop: {path} approved remotely by {}",
             self.machine_name(&peer)
@@ -77,6 +135,7 @@ impl Daemon {
                 author: p.author,
                 version: p.version,
                 size: p.size,
+                hash: p.hash,
                 can_approve: true,
             });
         }
@@ -98,6 +157,7 @@ impl Daemon {
                     author: p.author,
                     version: p.version,
                     size: p.size,
+                    hash: p.hash,
                     can_approve: status.accepts_approvals_from_you,
                 });
             }
@@ -105,17 +165,46 @@ impl Daemon {
         ApprovalsView { items }
     }
 
-    /// Approve a file here or on another machine.
-    pub async fn approve_on(&self, machine: Option<&str>, path: &str) -> Result<()> {
+    /// The content of `path` waiting on `machine` as this machine sees it
+    /// now: what an approval without a hash of its own refers to.
+    pub fn waiting_hash(&self, machine: Option<&str>, path: &str) -> Result<Option<String>> {
+        let id = self.resolve_machine(machine.unwrap_or(""))?;
+        let hash = if id == self.id() {
+            self.workshop
+                .list()
+                .into_iter()
+                .find(|e| e.path == path)
+                .map(|e| e.hash)
+        } else {
+            self.peers
+                .read()
+                .unwrap()
+                .get(&id)
+                .and_then(|p| p.status.as_ref())
+                .and_then(|s| s.pending_approvals.iter().find(|p| p.path == path))
+                .map(|p| p.hash.clone())
+        };
+        Ok(hash.filter(|h| !h.is_empty()))
+    }
+
+    /// Approve a file here or on another machine; `hash` is the content
+    /// that was read.
+    pub async fn approve_on(
+        &self,
+        machine: Option<&str>,
+        path: &str,
+        hash: Option<&str>,
+    ) -> Result<()> {
         let id = self.resolve_machine(machine.unwrap_or(""))?;
         if id == self.id() {
-            return self.workshop_approve(path);
+            return self.workshop_approve(path, hash);
         }
         self.node
             .request(
                 id,
                 &Request::WorkshopApprove {
                     path: path.to_string(),
+                    hash: hash.map(str::to_string),
                 },
             )
             .await
@@ -126,8 +215,11 @@ impl Daemon {
     pub async fn workshop_file_on(&self, machine: Option<&str>, path: &str) -> Result<FileContent> {
         crate::workshop::validate_path(path)?;
         let id = self.resolve_machine(machine.unwrap_or(""))?;
+        let hash;
         let bytes = if id == self.id() {
-            tokio::fs::read(self.workshop.dir().join(path)).await?
+            let bytes = tokio::fs::read(self.workshop.dir().join(path)).await?;
+            hash = crate::util::sha256_hex(&bytes);
+            bytes
         } else {
             let Response::Manifest(manifest) =
                 self.node.request(id, &Request::WorkshopManifest).await?
@@ -139,6 +231,7 @@ impl Daemon {
                 .get(path)
                 .filter(|e| !e.deleted)
                 .ok_or_else(|| anyhow!("no file {path} there"))?;
+            hash = entry.hash.clone();
             let request = Request::WorkshopFile {
                 path: path.to_string(),
                 hash: entry.hash.clone(),
@@ -155,6 +248,7 @@ impl Daemon {
             path: path.to_string(),
             text: String::from_utf8_lossy(shown).to_string(),
             truncated,
+            hash,
         })
     }
 }
