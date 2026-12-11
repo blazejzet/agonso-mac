@@ -7,7 +7,7 @@
 
 ## Code
 
-`<nameplate>-<word>-<word>`, e.g. `482193-amber-tiger`.
+`<nameplate>-<word>-<word>-<word>`, e.g. `482193-amber-tiger-maple`.
 
 - The **nameplate** (digits) picks a mailbox and is visible to the rendezvous.
 - The **whole code** (normalized: lowercase, `-` separated) is the SPAKE2 password.
@@ -30,7 +30,7 @@ Rules enforced by the `Mailbox` Durable Object:
 
 1. A nameplate can be claimed by a host **once**.
 2. A guest can connect **once**. This limits an attacker to a single online
-   guess per code, which is what makes two words (~16 bits) enough.
+   guess per code, which is what makes three words (~24 bits) plenty.
 3. Text frames are relayed verbatim to the other side, and queued (up to 32)
    while the other side is not connected. Max 64 KiB per frame.
 4. When either side disconnects, the other is disconnected and the nameplate is burned.
