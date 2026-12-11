@@ -69,6 +69,7 @@ impl Daemon {
         }
         let mut state = AutomationState::default();
         loop {
+            self.drop_non_members().await;
             self.sync_session_ports(&mut state).await;
             self.sync_session_folders();
             self.sync_auto_forwards().await;
@@ -359,9 +360,9 @@ impl Daemon {
     /// mounts whose project went away.
     #[cfg(target_os = "macos")]
     async fn sync_auto_mounts(&self, state: &mut AutomationState) {
-        if !self.config().auto_mount_projects {
-            return;
-        }
+        // With automatic mounting off, the ones made earlier still go away
+        // with their projects.
+        let enabled = self.config().auto_mount_projects;
         let offered: Vec<(MachineId, String)> = {
             let peers = self.peers.read().unwrap();
             peers
@@ -391,6 +392,9 @@ impl Daemon {
                     Err(err) => debug!("could not unmount {}: {err:#}", spec.mount_point),
                 }
             }
+        }
+        if !enabled {
+            return;
         }
         for (machine, project) in offered {
             let key = format!("{machine}/{project}");

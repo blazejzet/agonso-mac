@@ -137,6 +137,17 @@ impl Node {
         Ok(conn)
     }
 
+    /// Machines with a cached outgoing connection.
+    pub async fn connected(&self) -> Vec<MachineId> {
+        self.inner
+            .connections
+            .lock()
+            .await
+            .keys()
+            .copied()
+            .collect()
+    }
+
     /// Drop a cached connection (e.g. after an error).
     pub async fn forget(&self, peer: &MachineId) {
         if let Some(conn) = self.inner.connections.lock().await.remove(peer) {

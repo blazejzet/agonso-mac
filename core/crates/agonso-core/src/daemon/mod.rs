@@ -27,6 +27,7 @@ mod diagnostics;
 mod external_ext;
 mod handoff_ext;
 mod integrations_ext;
+mod membership;
 mod models;
 mod projects_ext;
 mod settings_ext;
@@ -135,6 +136,8 @@ pub struct Daemon {
     handoff_expected: Mutex<HashMap<MachineId, std::time::Instant>>,
     /// Questions asked on this Mac's screen (`confirm.rs`).
     confirm_gate: confirm::ConfirmGate,
+    /// Connections other machines opened to this one (`membership.rs`).
+    inbound: Mutex<Vec<(MachineId, Connection)>>,
     workshop_sync: tokio::sync::Mutex<()>,
     /// One git round at a time; the last round's result.
     workshop_git_lock: tokio::sync::Mutex<()>,
@@ -263,6 +266,7 @@ impl Daemon {
             pairings: Mutex::new(HashMap::new()),
             handoff_expected: Mutex::new(HashMap::new()),
             confirm_gate: Default::default(),
+            inbound: Mutex::new(Vec::new()),
             workshop_sync: tokio::sync::Mutex::new(()),
             workshop_git_lock: tokio::sync::Mutex::new(()),
             workshop_git: Mutex::new(None),
@@ -622,9 +626,7 @@ impl Daemon {
             log.append(&self.key, Op::RemoveMember { id })?;
         }
         self.save_circle()?;
-        self.peers.write().unwrap().remove(&id);
-        self.forwards.stop_machine(&id).await?;
-        self.node.forget(&id).await;
+        self.drop_non_members().await;
         info!("removed {} from the circle", id.fmt_short());
         Ok(())
     }
@@ -638,13 +640,9 @@ impl Daemon {
             state.controller != self.id() || state.members.len() == 1,
             "the controller cannot leave while other machines are members; remove them first"
         );
-        for id in state.members.keys() {
-            self.forwards.stop_machine(id).await?;
-            self.node.forget(id).await;
-        }
         *self.circle.write().unwrap() = None;
-        self.peers.write().unwrap().clear();
         self.save_circle()?;
+        self.drop_non_members().await;
         Ok(())
     }
 
@@ -903,6 +901,7 @@ impl Daemon {
                     conn.close(403u32.into(), b"not a circle member");
                     return;
                 }
+                me.track_inbound(peer, &conn);
                 me.serve_connection(peer, conn).await;
             });
         }
@@ -1400,6 +1399,8 @@ impl Daemon {
                 *self.circle.write().unwrap() = None;
                 self.save_circle()?;
             }
+            // Someone else might have been.
+            self.drop_non_members().await;
         }
         Ok(())
     }

@@ -266,7 +266,15 @@ impl Daemon {
             project: result.project.clone(),
             at: now_secs(),
         };
-        if registered.is_some() {
+        let went_home = registered
+            .as_ref()
+            .and_then(|p| p.origin.as_ref())
+            .is_some_and(|o| o.machine == request.to);
+        if went_home {
+            // The work is back where it came from: this copy's entry is done
+            // (its files stay; the other machine's mount of it goes away).
+            self.projects.unshare(&name)?;
+        } else if registered.is_some() {
             self.projects
                 .update(&name, |p| p.moved_to = Some(moved_to))?;
         } else {
@@ -477,6 +485,13 @@ impl Daemon {
                 .context("project record vanished")?;
             self.projects
                 .update(&original.name, |p| p.moved_to = None)?;
+            // An entry that only recorded the move has nothing left to say.
+            if super::membership::is_bare_record(&ProjectInfo {
+                moved_to: None,
+                ..original.clone()
+            }) {
+                self.projects.unshare(&original.name)?;
+            }
             original.name
         } else {
             let name = existing_copy

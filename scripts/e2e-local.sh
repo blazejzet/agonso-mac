@@ -513,6 +513,11 @@ laptop project move shop --from studio --to laptop >/dev/null
 [[ -e "$SHOP/wip.txt" ]] && fail "file deleted on studio should be deleted on laptop"
 [[ -f "$SHOP/node_modules/dep/index.js" ]] || fail "laptop's ignored dependencies must stay"
 ok "moved back: changes and deletions mirrored, local node_modules kept"
+# The round trip is over: no record of it stays on either machine.
+moved_left() { "$@" project --json | python3 -c 'import json,sys; v=json.load(sys.stdin); print(sum(1 for p in v["local"] if p.get("moved_to") or p.get("origin") or p["name"]=="shop"))'; }
+[[ "$(moved_left laptop)" == 0 ]] || fail "laptop still lists the finished move"
+[[ "$(moved_left studio)" == 0 ]] || fail "studio still lists the finished move"
+ok "finished move is no longer listed on laptop or studio"
 
 step "integrations: agents on laptop know about Agonso"
 wait_for 30 "Claude Code config has the agonso server" sh -c "grep -q '\"agonso\"' '$LAPTOP/home/.claude.json'"
@@ -551,8 +556,16 @@ grep -q "agonso:" "$LAPTOP/home/.ssh/authorized_keys" && fail "unsharing should 
 ok "laptop stopped sharing: keys removed"
 
 step "membership: laptop removes studio; studio is refused afterwards"
+laptop forward web.studio --port 17798 >/dev/null 2>&1 || true
+pointing_at_studio() { # forwards and mounts on laptop that still point at studio
+  laptop services --json | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["forwards"]))'
+  laptop project --json | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["mounts"]))'
+}
+BEFORE=$(pointing_at_studio | paste -sd+ - | bc)
+[[ "$BEFORE" -ge 1 ]] || fail "expected a forward or mount to studio before removing it"
 laptop remove studio >/dev/null
 [[ "$(members laptop)" == 1 ]] || fail "laptop should have 1 member after removal"
-ok "studio removed"
+[[ "$(pointing_at_studio | paste -sd+ - | bc)" == 0 ]] || fail "forwards or mounts to studio survived its removal"
+ok "studio removed; its forwards and mounts on laptop are gone ($BEFORE closed)"
 
 printf '\n\033[32mAll end-to-end checks passed.\033[0m\n'
