@@ -7,7 +7,7 @@
 
 ## Code
 
-`<nameplate>-<word>-<word>`, e.g. `4821-amber-tiger`.
+`<nameplate>-<word>-<word>`, e.g. `482193-amber-tiger`.
 
 - The **nameplate** (digits) picks a mailbox and is visible to the rendezvous.
 - The **whole code** (normalized: lowercase, `-` separated) is the SPAKE2 password.
