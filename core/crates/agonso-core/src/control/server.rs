@@ -882,7 +882,7 @@ async fn confirm_settings(
     current: Option<&crate::config::Config>,
     place: &str,
 ) -> Result<(), ApiError> {
-    let changes = loosened(patch, current);
+    let changes = crate::daemon::loosened(patch, current);
     if changes.is_empty() {
         return Ok(());
     }
@@ -892,68 +892,6 @@ async fn confirm_settings(
     )
     .await?;
     Ok(())
-}
-
-/// The parts of `patch` that give other machines or programs more power.
-fn loosened(patch: &ConfigPatch, current: Option<&crate::config::Config>) -> Vec<String> {
-    let other = patch.other.as_ref();
-    let flag = |named: Option<bool>, key: &str| {
-        named.or_else(|| {
-            other?
-                .get(key)
-                .or_else(|| other?.get(&key.replace('_', "-")))?
-                .as_bool()
-        })
-    };
-    let value =
-        |key: &str| other.and_then(|o| o.get(key).or_else(|| o.get(&key.replace('_', "-"))));
-    let mut changes = Vec::new();
-    if flag(patch.allow_remote_agents, "allow_remote_agents") == Some(true)
-        && !current.is_some_and(|c| c.allow_remote_agents)
-    {
-        changes.push(
-            "• Other machines of the circle may start agent sessions (programs with a shell)."
-                .into(),
-        );
-    }
-    if flag(patch.workshop_auto_approve, "workshop_auto_approve") == Some(true)
-        && !current.is_some_and(|c| c.workshop_auto_approve)
-    {
-        changes.push("• Scripts written on other machines may run without being approved.".into());
-    }
-    let approvers = patch
-        .remote_approvers
-        .clone()
-        .or_else(|| serde_json::from_value::<Vec<String>>(value("remote_approvers")?.clone()).ok());
-    if let Some(approvers) = approvers
-        && approvers
-            .iter()
-            .any(|a| !current.is_some_and(|c| c.remote_approvers.contains(a)))
-    {
-        changes.push(format!(
-            "• These machines may approve scripts remotely: {}.",
-            approvers.join(", ")
-        ));
-    }
-    if let Some(programs) = value("agent_programs")
-        && current
-            .is_none_or(|c| serde_json::to_value(&c.agent_programs).ok().as_ref() != Some(programs))
-    {
-        changes.push(format!(
-            "• The programs started as agents change to: {programs}."
-        ));
-    }
-    if let Some(remote) = value("workshop_git_remote")
-        && !remote.is_null()
-        && current.is_none_or(|c| {
-            serde_json::to_value(&c.workshop_git_remote).ok().as_ref() != Some(remote)
-        })
-    {
-        changes.push(format!(
-            "• The workshop is pushed to the git repository {remote}."
-        ));
-    }
-    changes
 }
 
 async fn shutdown(State(d): State<AppState>) -> Json<serde_json::Value> {

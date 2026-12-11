@@ -15,7 +15,12 @@ use crate::{
 
 impl Daemon {
     /// Peer side: answer a settings request if `peer` is the controller.
-    pub(super) fn settings_for_controller(
+    ///
+    /// The controller manages the circle, but it is another computer: a change
+    /// that lets machines or programs do more here (run agents, approve
+    /// scripts, other agent programs, other servers) is asked about on this
+    /// Mac's screen first, as it would be if a program here had asked.
+    pub(super) async fn settings_for_controller(
         &self,
         peer: MachineId,
         patch: Option<ConfigPatch>,
@@ -27,6 +32,22 @@ impl Daemon {
             return Response::error(
                 "only the circle's controller can see or change this machine's settings",
             );
+        }
+        if let Some(patch) = &patch {
+            let changes = super::loosened(patch, Some(&self.config()));
+            if !changes.is_empty()
+                && let Err(err) = self
+                    .confirm_on_screen(
+                        &format!(
+                            "{} (the circle's controller) wants to change what is allowed on this Mac",
+                            self.machine_name(&peer)
+                        ),
+                        &changes.join("\n"),
+                    )
+                    .await
+            {
+                return Response::error(format!("{err:#}"));
+            }
         }
         let result = match patch {
             Some(patch) => {

@@ -8,14 +8,82 @@
 //! learns of the change: after the controller removes a member, after a
 //! newer circle log arrives, after leaving, and on every automation round.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, time::Duration};
 
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use super::Daemon;
-use crate::{MachineId, services::Visibility};
+use crate::{
+    MachineId,
+    net::{Request, Response, read_frame, write_frame},
+    services::Visibility,
+};
+
+/// A removed machine asks again after this many failed polls of one member.
+const ASK_EVERY_FAILURES: u32 = 20;
 
 impl Daemon {
+    /// A machine that is not a member connected. If it was removed from this
+    /// circle, answer its one question (the circle log) with the log up to its
+    /// removal, signed by the controller like every log, so it can see for
+    /// itself that it is out and stop showing a circle it is no longer in.
+    /// Returns whether it was told. The caller closes the connection.
+    pub(super) async fn serve_farewell(
+        &self,
+        peer: MachineId,
+        conn: &iroh::endpoint::Connection,
+    ) -> bool {
+        let log = self.circle.read().unwrap().clone();
+        let Some(farewell) = log.and_then(|log| log.until_removal_of(&peer)) else {
+            return false;
+        };
+        let told = async {
+            // Its first request may be anything (usually a status poll); only
+            // the log request is answered. A few streams, then the door shuts.
+            for _ in 0..4 {
+                let (mut send, mut recv) = conn.accept_bi().await.ok()?;
+                let request: Request = read_frame(&mut recv).await.ok()?;
+                if !matches!(request, Request::Log) {
+                    let _ = send.reset(403u32.into());
+                    continue;
+                }
+                write_frame(&mut send, &Response::Log(farewell.clone()))
+                    .await
+                    .ok()?;
+                send.finish().ok()?;
+                // Let the answer arrive before the connection is closed.
+                let _ = tokio::time::timeout(Duration::from_secs(5), send.stopped()).await;
+                return Some(());
+            }
+            None
+        };
+        matches!(
+            tokio::time::timeout(Duration::from_secs(20), told).await,
+            Ok(Some(()))
+        )
+    }
+
+    /// A member did not answer. It may be offline, or this machine may have
+    /// been removed from the circle: members close the door on a removed
+    /// machine, but still give it the circle log up to its removal. Ask for it
+    /// on the second failed poll and then now and again.
+    pub(super) async fn ask_if_removed(&self, peer: MachineId) {
+        let failures = self
+            .peers
+            .read()
+            .unwrap()
+            .get(&peer)
+            .map_or(0, |p| p.failures);
+        if failures != 2 && (failures == 0 || !failures.is_multiple_of(ASK_EVERY_FAILURES)) {
+            return;
+        }
+        match tokio::time::timeout(Duration::from_secs(15), self.pull_circle(peer)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => debug!("circle log from {}: {err:#}", peer.fmt_short()),
+            Err(_) => debug!("circle log from {}: timed out", peer.fmt_short()),
+        }
+    }
+
     /// Note an accepted connection so it can be closed if its peer is removed.
     pub(super) fn track_inbound(&self, peer: MachineId, conn: &iroh::endpoint::Connection) {
         let mut inbound = self.inbound.lock().unwrap();

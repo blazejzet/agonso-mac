@@ -288,7 +288,6 @@ impl Meter {
 pub struct UsageReport {
     pub circle: String,
     pub machine: String,
-    pub name: String,
     /// `macos`, `ios` or `linux`.
     pub platform: String,
     pub version: String,
@@ -491,14 +490,25 @@ pub fn format_speed(bytes_per_sec: u64) -> String {
 
 /// The plan's display name.
 pub fn plan_name(status: &CircleUsageStatus) -> String {
-    if !status.plan.name.is_empty() {
-        return status.plan.name.clone();
+    // The name comes from the server and ends up on screen and in the text
+    // given to agents: a short label, nothing that reads as a sentence.
+    let label = |text: &str| -> String {
+        text.chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '+'))
+            .take(24)
+            .collect::<String>()
+            .trim()
+            .to_string()
+    };
+    let name = label(&status.plan.name);
+    if !name.is_empty() {
+        return name;
     }
     match status.plan.id.as_str() {
         "" | "free" => "Free".into(),
         "tier1" => "Tier 1".into(),
         "tier3" => "Tier 3".into(),
-        other => other.into(),
+        other => label(other),
     }
 }
 
@@ -761,7 +771,6 @@ mod tests {
         let report = UsageReport {
             circle: "3f0c".repeat(8),
             machine: key.public().to_string(),
-            name: "Mac Studio".into(),
             platform: "macos".into(),
             version: "0.6.7".into(),
             month: "2026-12".into(),

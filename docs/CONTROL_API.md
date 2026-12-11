@@ -92,7 +92,9 @@ of about two minutes; a refusal or no answer is an error):
 - `PATCH` of `/v1/config`, `/v1/machines/{machine}/config` or
   `/v1/circle/config` when it turns on `allow_remote_agents` or
   `workshop_auto_approve`, adds `remote_approvers`, or changes
-  `agent_programs` or `workshop_git_remote`.
+  `agent_programs`, `workshop_git_remote`, `update_url`, `update_channel`,
+  `rendezvous_url` or `relay_url`. When the controller changes such a setting
+  on another machine, that machine asks on its own screen as well.
 
 After a refusal further questions are declined for 30 seconds. On a Mac
 nobody sits at, set `"confirm_on_screen": false` in `config.json` by hand; no

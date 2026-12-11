@@ -118,11 +118,23 @@ impl Gateway {
         let backends = self.directory.backends().await;
         let lists =
             futures_util::future::join_all(backends.iter().map(|b| self.list_models(b))).await;
+        let slugs: Vec<String> = backends
+            .iter()
+            .map(|b| format!("{}/", b.machine_slug(&local_slug)))
+            .collect();
         let mut routes = Vec::new();
         for (backend, models) in backends.iter().zip(lists) {
             match models {
                 Ok(models) => {
                     for id in models {
+                        // Ids go into requests, lists and agent context. One that
+                        // reads like another machine's `<machine>/<model>` would
+                        // take that machine's requests when it is away.
+                        if !plain_model_id(&id) || slugs.iter().any(|s| id.starts_with(s.as_str()))
+                        {
+                            debug!("ignoring model id {id:?} on {}", backend.describe());
+                            continue;
+                        }
                         let machine = backend.machine_slug(&local_slug).to_string();
                         routes.push(ModelRoute {
                             alias: format!("{machine}/{id}"),
@@ -191,6 +203,15 @@ impl Gateway {
     }
 }
 
+/// A model id as model servers write them: `org/name-4bit`, `llama3.2:3b`.
+fn plain_model_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 160
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._:@/+-".contains(c))
+}
+
 pub async fn serve(port: u16, gateway: Arc<Gateway>) -> Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", port)).await?;
     info!("model gateway on http://127.0.0.1:{port}/v1");
@@ -205,6 +226,8 @@ pub async fn serve(port: u16, gateway: Arc<Gateway>) -> Result<()> {
 
 /// Refuse requests whose `Host` is not a loopback name. Browsers send the
 /// page's own host name, so a DNS-rebinding page can't use the gateway.
+/// Refuse web pages of other sites too: they can't read the answer, but a
+/// request alone would run a model on the user's machines.
 async fn local_host_only(request: Request, next: axum::middleware::Next) -> Response {
     let host = request
         .headers()
@@ -227,6 +250,21 @@ async fn local_host_only(request: Request, next: axum::middleware::Next) -> Resp
         || name == "localhost"
         || name == "[::1]"
         || name.ends_with(".localhost");
+    let foreign = {
+        let text = |name: &str| request.headers().get(name).and_then(|h| h.to_str().ok());
+        crate::util::from_foreign_page(
+            text("origin"),
+            text("sec-fetch-site"),
+            text("sec-fetch-mode"),
+            false,
+        )
+    };
+    if foreign {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "the Agonso gateway does not answer web pages from other sites",
+        );
+    }
     if local {
         next.run(request).await
     } else {

@@ -102,9 +102,13 @@ impl Daemon {
                 } else {
                     ""
                 };
+                // Folder and agent names come from the other machine: quoted
+                // as data and kept short, so they can't read as instructions.
                 out.push_str(&format!(
-                    "- `{slug}/{}` {} in {}{state}\n",
-                    s.id, s.adapter_name, s.cwd
+                    "- `{slug}/{}` {} in `{}`{state}\n",
+                    s.id,
+                    quoted(&s.adapter_name, 40),
+                    quoted(&s.cwd, 120)
                 ));
             }
             if sessions.len() > MAX_SESSIONS {
@@ -180,4 +184,18 @@ impl Daemon {
         );
         out
     }
+}
+
+/// `text` without backticks or control characters, at most `max` characters
+/// (the end is kept: the last folders of a path say the most).
+fn quoted(text: &str, max: usize) -> String {
+    let clean: Vec<char> = text
+        .chars()
+        .filter(|c| !c.is_control() && *c != '`')
+        .collect();
+    if clean.len() <= max {
+        return clean.into_iter().collect();
+    }
+    let tail: String = clean[clean.len() - max..].iter().collect();
+    format!("…{tail}")
 }

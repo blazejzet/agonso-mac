@@ -176,7 +176,6 @@ impl Daemon {
         let report = UsageReport {
             circle,
             machine: self.id().to_string(),
-            name: config.machine_name.clone(),
             platform: std::env::consts::OS.into(),
             version: VERSION.into(),
             month: traffic.month,
@@ -241,9 +240,19 @@ impl Daemon {
         self.sample_usage();
         let meter = self.usage.meter.lock().unwrap();
         let file = meter.file();
+        // The Worker knows machines by id only; the names come from this machine's circle.
+        let mut status = file.status.clone();
+        if let Some(status) = &mut status {
+            for m in &mut status.machines {
+                m.name = match m.machine.parse::<crate::MachineId>() {
+                    Ok(id) => self.machine_name(&id),
+                    Err(_) => String::new(),
+                };
+            }
+        }
         UsageView {
             circle: self.circle_id(),
-            status: file.status.clone(),
+            status,
             this_machine: meter.this_machine(),
             throttled: self.node.throttle().active(),
             updated_at: file.updated_at,

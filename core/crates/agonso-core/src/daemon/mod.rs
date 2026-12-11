@@ -19,6 +19,7 @@ mod agents_ext;
 mod approvals;
 mod automation;
 mod confirm;
+pub use confirm::loosened;
 mod console_ext;
 mod context_ext;
 mod credentials_ext;
@@ -92,6 +93,9 @@ struct PeerView {
     failures: u32,
 }
 
+/// A member may rename itself this often.
+const RENAME_EVERY: Duration = Duration::from_secs(60);
+
 /// A peer counts as offline only after this many failed polls in a row
 /// (a single slow reply over a busy relay is not "offline").
 const OFFLINE_AFTER_FAILURES: u32 = 3;
@@ -138,6 +142,8 @@ pub struct Daemon {
     confirm_gate: confirm::ConfirmGate,
     /// Connections other machines opened to this one (`membership.rs`).
     inbound: Mutex<Vec<(MachineId, Connection)>>,
+    /// When each member last renamed itself (every rename is a log entry).
+    renamed_at: Mutex<HashMap<MachineId, std::time::Instant>>,
     workshop_sync: tokio::sync::Mutex<()>,
     /// One git round at a time; the last round's result.
     workshop_git_lock: tokio::sync::Mutex<()>,
@@ -267,6 +273,7 @@ impl Daemon {
             handoff_expected: Mutex::new(HashMap::new()),
             confirm_gate: Default::default(),
             inbound: Mutex::new(Vec::new()),
+            renamed_at: Mutex::new(HashMap::new()),
             workshop_sync: tokio::sync::Mutex::new(()),
             workshop_git_lock: tokio::sync::Mutex::new(()),
             workshop_git: Mutex::new(None),
@@ -335,8 +342,10 @@ impl Daemon {
             pid: std::process::id(),
             version: VERSION.into(),
         };
-        write_json(&self.paths.control(), &control)?;
-        crate::util::make_private(&self.paths.control())?;
+        crate::util::write_private_atomic(
+            &self.paths.control(),
+            &serde_json::to_vec_pretty(&control)?,
+        )?;
         // A restart into a new version is complete once we are reachable.
         crate::updates::restart::clear_marker(&self.paths);
         info!("control API on http://127.0.0.1:{port}");
@@ -897,7 +906,14 @@ impl Daemon {
                 };
                 let peer = conn.remote_id();
                 if !me.is_member(&peer) {
-                    warn!("refusing connection from non-member {}", peer.fmt_short());
+                    if me.serve_farewell(peer, &conn).await {
+                        info!(
+                            "told {} that it was removed from the circle",
+                            peer.fmt_short()
+                        );
+                    } else {
+                        warn!("refusing connection from non-member {}", peer.fmt_short());
+                    }
                     conn.close(403u32.into(), b"not a circle member");
                     return;
                 }
@@ -1039,9 +1055,27 @@ impl Daemon {
             Request::RenameSelf { name } => {
                 let response = match self.circle_state() {
                     Some(state) if state.controller == self.id() => {
-                        match self.rename_member(&peer.to_string(), name.trim()) {
-                            Ok(()) => Response::Ok,
-                            Err(err) => Response::error(err),
+                        // Each rename adds an entry every machine keeps for good:
+                        // a member may not grow the log as fast as it likes.
+                        let too_soon = {
+                            let mut renamed = self.renamed_at.lock().unwrap();
+                            let recent = renamed
+                                .get(&peer)
+                                .is_some_and(|at| at.elapsed() < RENAME_EVERY);
+                            if !recent {
+                                renamed.insert(peer, std::time::Instant::now());
+                            }
+                            recent
+                        };
+                        if too_soon {
+                            Response::error(
+                                "this machine was renamed a moment ago; try again in a minute",
+                            )
+                        } else {
+                            match self.rename_member(&peer.to_string(), name.trim()) {
+                                Ok(()) => Response::Ok,
+                                Err(err) => Response::error(err),
+                            }
                         }
                     }
                     _ => Response::error("this machine is not the circle's controller"),
@@ -1049,11 +1083,11 @@ impl Daemon {
                 write_frame(&mut send, &response).await?;
             }
             Request::GetConfig => {
-                let response = self.settings_for_controller(peer, None);
+                let response = self.settings_for_controller(peer, None).await;
                 write_frame(&mut send, &response).await?;
             }
             Request::PatchConfig(patch) => {
-                let response = self.settings_for_controller(peer, Some(*patch));
+                let response = self.settings_for_controller(peer, Some(*patch)).await;
                 write_frame(&mut send, &response).await?;
             }
             Request::Fs { project, op } => {
@@ -1300,7 +1334,10 @@ impl Daemon {
             Ok(Ok(other)) => {
                 return self.mark_offline(peer, format!("unexpected response {other:?}"));
             }
-            Ok(Err(err)) => return self.mark_offline(peer, format!("{err:#}")),
+            Ok(Err(err)) => {
+                self.mark_offline(peer, format!("{err:#}"));
+                return self.ask_if_removed(peer).await;
+            }
             Err(_) => return self.mark_offline(peer, "timed out".into()),
         };
         let was_online = self
@@ -1395,7 +1432,10 @@ impl Daemon {
             info!("circle updated from {}", peer.fmt_short());
             // We might have been removed.
             if !self.is_member(&self.id()) {
-                warn!("this machine was removed from the circle");
+                warn!(
+                    "this machine was removed from the circle (learned from {})",
+                    self.machine_name(&peer)
+                );
                 *self.circle.write().unwrap() = None;
                 self.save_circle()?;
             }

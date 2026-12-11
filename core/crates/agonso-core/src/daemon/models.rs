@@ -137,7 +137,9 @@ impl Daemon {
             {
                 backends.push(Backend::Remote {
                     machine: id,
-                    machine_slug: slugify(&status.name),
+                    // The name from the circle log (unique, set by the controller's
+                    // log), not the one the machine reports about itself.
+                    machine_slug: slugify(&self.machine_name(&id)),
                     service: service.name,
                 });
             }

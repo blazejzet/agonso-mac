@@ -568,4 +568,11 @@ laptop remove studio >/dev/null
 [[ "$(pointing_at_studio | paste -sd+ - | bc)" == 0 ]] || fail "forwards or mounts to studio survived its removal"
 ok "studio removed; its forwards and mounts on laptop are gone ($BEFORE closed)"
 
+# Studio is not told by a message it could miss: it asks, and laptop answers a removed
+# machine with the signed circle log up to its removal.
+out_of_circle() { "$@" status --json | python3 -c 'import json,sys; sys.exit(0 if not json.load(sys.stdin).get("circle") else 1)'; }
+wait_for 120 "studio learns that it was removed" out_of_circle studio
+grep -q "told .* that it was removed from the circle" "$LAPTOP/daemon.log" || fail "laptop should have answered studio with the circle log"
+ok "studio learned from laptop that it was removed and no longer shows the circle"
+
 printf '\n\033[32mAll end-to-end checks passed.\033[0m\n'

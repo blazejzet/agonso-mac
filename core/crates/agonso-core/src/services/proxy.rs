@@ -62,9 +62,23 @@ async fn handle(
         }
     }
 
-    let Some(host) = host_header(&head) else {
+    let Some(host) = header(&head, "host") else {
         return respond(&mut socket, 400, "missing Host header").await;
     };
+    // A web page of another site may link to a service, not call it.
+    if crate::util::from_foreign_page(
+        header(&head, "origin").as_deref(),
+        header(&head, "sec-fetch-site").as_deref(),
+        header(&head, "sec-fetch-mode").as_deref(),
+        true,
+    ) {
+        return respond(
+            &mut socket,
+            403,
+            "Agonso services do not answer web pages from other sites\n",
+        )
+        .await;
+    }
     let Some((service, machine_label)) = parse_host(&host) else {
         let help = format!(
             "Agonso service proxy.\nUse http://<service>.<machine>.localhost:{port}/ (got Host: {host})\n"
@@ -95,7 +109,7 @@ async fn handle(
     Ok(())
 }
 
-fn host_header(head: &[u8]) -> Option<String> {
+fn header(head: &[u8], wanted: &str) -> Option<String> {
     let text = String::from_utf8_lossy(head);
     text.lines()
         .skip(1)
@@ -103,7 +117,7 @@ fn host_header(head: &[u8]) -> Option<String> {
         .find_map(|line| {
             let (name, value) = line.split_once(':')?;
             name.trim()
-                .eq_ignore_ascii_case("host")
+                .eq_ignore_ascii_case(wanted)
                 .then(|| value.trim().to_string())
         })
 }
@@ -133,6 +147,7 @@ async fn respond(socket: &mut TcpStream, status: u16, body: &str) -> Result<()> 
     let reason = match status {
         400 => "Bad Request",
         404 => "Not Found",
+        403 => "Forbidden",
         431 => "Request Header Fields Too Large",
         _ => "Bad Gateway",
     };
@@ -170,7 +185,7 @@ mod tests {
         );
         let head = b"GET / HTTP/1.1\r\nHost: web.mini.localhost:7780\r\nAccept: */*\r\n\r\n";
         assert_eq!(
-            host_header(head).as_deref(),
+            header(head, "host").as_deref(),
             Some("web.mini.localhost:7780")
         );
     }

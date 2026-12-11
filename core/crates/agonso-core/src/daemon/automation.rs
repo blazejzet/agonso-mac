@@ -196,11 +196,26 @@ impl Daemon {
         }
     }
 
+    /// Ports another machine's dev server must not take over on this Mac just
+    /// because they happen to be free: system ports, Agonso's own, the ports
+    /// of services this machine shares, and the usual local model servers and
+    /// databases. A program here that expects its own server behind such a
+    /// port would silently talk to the other machine instead.
+    fn port_is_spoken_for(&self, port: u16) -> bool {
+        const WELL_KNOWN: [u16; 9] = [1234, 3306, 5432, 5900, 6379, 8000, 11434, 27017, 1337];
+        let config = self.config();
+        port < 1024
+            || WELL_KNOWN.contains(&port)
+            || [config.control_port, config.proxy_port, config.models_port].contains(&port)
+            || self.services.list().iter().any(|s| s.port == port)
+    }
+
     /// Keep local forwards for remote session ports meant for this machine.
     async fn sync_auto_forwards(&self) {
         let enabled = self.config().auto_forward_session_ports;
         let mut wanted: Vec<(MachineId, String, u16)> = Vec::new();
         if enabled {
+            let me = self.id();
             let peers = self.peers.read().unwrap();
             for (id, view) in peers.iter() {
                 if !self.is_member(id) {
@@ -208,7 +223,17 @@ impl Daemon {
                 }
                 if let Some(status) = &view.status {
                     for service in &status.services {
-                        if service.provider == SESSION_PROVIDER {
+                        // Only what this feature is for: a port opened by a session
+                        // that this machine started there. Anything else a machine
+                        // labels "session" is not forwarded by itself.
+                        let of_my_session = status
+                            .sessions
+                            .iter()
+                            .any(|s| s.started_by == me && s.ports.contains(&service.port));
+                        if service.provider == SESSION_PROVIDER
+                            && service.name == format!("port-{}", service.port)
+                            && of_my_session
+                        {
                             wanted.push((*id, service.name.clone(), service.port));
                         }
                     }
@@ -243,9 +268,15 @@ impl Daemon {
             {
                 continue;
             }
-            // Same port as on the other machine when it's free here.
+            // Same port as on the other machine when it's free here, unless
+            // programs on this Mac expect something of their own behind it.
             let mut started = None;
-            for local_port in [port, 0] {
+            let same = if self.port_is_spoken_for(port) {
+                0
+            } else {
+                port
+            };
+            for local_port in [same, 0] {
                 let spec = ForwardSpec {
                     machine,
                     service: service.clone(),

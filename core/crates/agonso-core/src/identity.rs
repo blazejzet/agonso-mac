@@ -9,7 +9,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use iroh::SecretKey;
 
-use crate::util::{make_private, write_atomic};
+use crate::util::write_private_atomic;
 
 /// Load the machine key, generating and storing a new one on first run.
 pub fn load_or_create(path: &Path) -> Result<SecretKey> {
@@ -24,8 +24,7 @@ pub fn load_or_create(path: &Path) -> Result<SecretKey> {
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             let key = SecretKey::generate();
-            write_atomic(path, hex::encode(key.to_bytes()).as_bytes())?;
-            make_private(path)?;
+            write_private_atomic(path, hex::encode(key.to_bytes()).as_bytes())?;
             Ok(key)
         }
         Err(err) => Err(err).with_context(|| format!("reading {}", path.display())),

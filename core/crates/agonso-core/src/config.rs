@@ -59,7 +59,14 @@ impl Paths {
 
     pub fn ensure(&self) -> Result<()> {
         std::fs::create_dir_all(&self.home)
-            .with_context(|| format!("creating {}", self.home.display()))
+            .with_context(|| format!("creating {}", self.home.display()))?;
+        // Keys, tokens and settings live here: nobody else on this Mac looks in.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.home, std::fs::Permissions::from_mode(0o700));
+        }
+        Ok(())
     }
 
     pub fn config(&self) -> PathBuf {

@@ -152,6 +152,37 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Atomically replace `path` with `bytes` in a file only this user can read.
+/// The file is private from the moment it exists (not written first and
+/// restricted afterwards): keys and tokens go through here.
+pub fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!(
+        "{}.tmp-{}",
+        path.extension().and_then(|e| e.to_str()).unwrap_or(""),
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&tmp);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&tmp)
+        .with_context(|| format!("creating {}", tmp.display()))?;
+    file.write_all(bytes)
+        .with_context(|| format!("writing {}", tmp.display()))?;
+    drop(file);
+    std::fs::rename(&tmp, path).with_context(|| format!("renaming into {}", path.display()))?;
+    Ok(())
+}
+
 /// Restrict a file to the current user (0600).
 pub fn make_private(path: &Path) -> Result<()> {
     #[cfg(unix)]
@@ -264,5 +295,93 @@ mod tests {
         assert_eq!(match_machine("studio", &machines), MachineMatch::Ambiguous);
         assert_eq!(match_machine("imac", &machines), MachineMatch::None);
         assert_eq!(match_machine("ma", &machines), MachineMatch::None);
+    }
+}
+
+/// Whether a browser request comes from a web page that is not on this computer.
+///
+/// The service proxy and the model gateway listen on loopback, where any web
+/// page the user has open can send requests (it cannot read the answers, but
+/// a request alone can start work or change data). Browsers say where a
+/// request comes from: `Origin` on every cross-origin POST and CORS request,
+/// and `Sec-Fetch-Site` on all requests. Programs that are not browsers send
+/// neither and are not affected. `navigation` allows following a link from
+/// another site (a page being opened, not a script calling in).
+pub fn from_foreign_page(
+    origin: Option<&str>,
+    fetch_site: Option<&str>,
+    fetch_mode: Option<&str>,
+    navigation: bool,
+) -> bool {
+    if origin.is_some_and(|o| !is_local_origin(o)) {
+        return true;
+    }
+    let cross_site = fetch_site.is_some_and(|s| s.trim().eq_ignore_ascii_case("cross-site"));
+    let navigating = fetch_mode.is_some_and(|m| m.trim().eq_ignore_ascii_case("navigate"));
+    cross_site && !(navigation && navigating)
+}
+
+/// `http://localhost:3000`, `http://web.studio.localhost:7780`, `http://127.0.0.1`.
+fn is_local_origin(origin: &str) -> bool {
+    let origin = origin.trim().to_ascii_lowercase();
+    let Some(rest) = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+    else {
+        return false; // "null", file:, extensions
+    };
+    let host = if let Some(v6) = rest.strip_prefix('[') {
+        return v6.split(']').next() == Some("::1");
+    } else {
+        rest.split([':', '/']).next().unwrap_or("")
+    };
+    host == "localhost"
+        || host == "127.0.0.1"
+        || host.ends_with(".localhost")
+        || host.ends_with(".agonso")
+}
+
+#[cfg(test)]
+mod origin_tests {
+    use super::from_foreign_page as foreign;
+
+    #[test]
+    fn only_pages_on_this_computer_may_call_in() {
+        // Not a browser.
+        assert!(!foreign(None, None, None, false));
+        // Pages served from this computer or through the proxy.
+        assert!(!foreign(
+            Some("http://localhost:3000"),
+            Some("same-site"),
+            Some("cors"),
+            false
+        ));
+        assert!(!foreign(
+            Some("http://web.studio.localhost:7780"),
+            None,
+            None,
+            false
+        ));
+        assert!(!foreign(Some("http://[::1]:8080"), None, None, false));
+        // Any other page.
+        assert!(foreign(Some("https://example.com"), None, None, true));
+        assert!(foreign(Some("null"), None, None, true));
+        assert!(foreign(
+            Some("http://localhost.example.com"),
+            None,
+            None,
+            true
+        ));
+        assert!(foreign(
+            Some("http://evil.com/.localhost"),
+            None,
+            None,
+            true
+        ));
+        // An image or form without Origin is still marked by the browser.
+        assert!(foreign(None, Some("cross-site"), Some("no-cors"), true));
+        // Following a link to a service is fine for the proxy, not for the gateway.
+        assert!(!foreign(None, Some("cross-site"), Some("navigate"), true));
+        assert!(foreign(None, Some("cross-site"), Some("navigate"), false));
     }
 }

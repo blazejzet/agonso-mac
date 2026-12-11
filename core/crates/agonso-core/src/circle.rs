@@ -258,6 +258,22 @@ impl CircleLog {
         self.entries.first().map(|e| e.hash())
     }
 
+    /// For a machine that was removed and is not a member now: the log up to
+    /// its removal. That much it may still be given, so it can verify that it
+    /// is out; what happened in the circle afterwards is not its business.
+    pub fn until_removal_of(&self, id: &MachineId) -> Option<CircleLog> {
+        if self.verify().ok()?.is_member(id) {
+            return None;
+        }
+        let last = self
+            .entries
+            .iter()
+            .rposition(|e| matches!(&e.entry.op, Op::RemoveMember { id: gone } if gone == id))?;
+        Some(CircleLog {
+            entries: self.entries[..=last].to_vec(),
+        })
+    }
+
     /// Adopt `other` if it is a valid extension of this log.
     /// Returns `true` when the local log changed.
     pub fn merge(&mut self, other: &CircleLog) -> Result<bool> {
@@ -343,6 +359,7 @@ mod tests {
         // A replica adopts the longer log.
         let mut replica = copy;
         assert!(replica.merge(&log).unwrap());
+        assert!(log.until_removal_of(&studio.public()).is_none());
         assert_eq!(replica, log);
         assert!(!replica.merge(&log).unwrap());
 
