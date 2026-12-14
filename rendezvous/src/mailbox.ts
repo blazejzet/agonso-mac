@@ -32,8 +32,8 @@ interface MailboxState {
 const TTL_MS = 10 * 60 * 1000;
 /** Maximum size of a single relayed message. Pairing messages are tiny. */
 const MAX_MESSAGE_BYTES = 64 * 1024;
-/** Maximum number of queued messages per side. */
-const MAX_QUEUE = 32;
+/** Maximum number of queued messages per side (with the size cap, well under a storage value's limit). */
+const MAX_QUEUE = 16;
 
 export class Mailbox extends DurableObject {
   async fetch(request: Request): Promise<Response> {
@@ -79,7 +79,8 @@ export class Mailbox extends DurableObject {
   }
 
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
-    const size = typeof message === "string" ? message.length : message.byteLength;
+    // Bytes, not UTF-16 units: a string of 3-byte characters is three times its length.
+    const size = typeof message === "string" ? new TextEncoder().encode(message).byteLength : message.byteLength;
     if (size > MAX_MESSAGE_BYTES) {
       ws.close(1009, "message too large");
       return;

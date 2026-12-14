@@ -2,6 +2,9 @@
 export function json(body: unknown, status = 200, headers?: HeadersInit): Response {
   const h = new Headers(headers);
   h.set("content-type", "application/json; charset=utf-8");
+  h.set("x-content-type-options", "nosniff");
+  h.set("strict-transport-security", "max-age=31536000");
+  if (!h.has("cache-control")) h.set("cache-control", "no-store");
   return new Response(JSON.stringify(body), { status, headers: h });
 }
 
@@ -74,8 +77,27 @@ export async function timingSafeEqualStr(a: string, b: string): Promise<boolean>
 export async function readBody(request: Request, maxBytes: number): Promise<Uint8Array> {
   const declared = Number(request.headers.get("content-length") ?? "0");
   if (declared > maxBytes) throw new HttpError(413, "body too large");
-  const buf = new Uint8Array(await request.arrayBuffer());
-  if (buf.byteLength > maxBytes) throw new HttpError(413, "body too large");
+  // Read piece by piece: a body sent without a length is cut off at the cap, not buffered whole.
+  if (!request.body) return new Uint8Array(0);
+  const reader = request.body.getReader();
+  const parts: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => {});
+      throw new HttpError(413, "body too large");
+    }
+    parts.push(value);
+  }
+  const buf = new Uint8Array(total);
+  let at = 0;
+  for (const part of parts) {
+    buf.set(part, at);
+    at += part.byteLength;
+  }
   return buf;
 }
 
