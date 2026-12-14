@@ -97,5 +97,11 @@ struct VSCodeOpened: Decodable, Sendable, Hashable {
     var path: String
 
     /// The URL to open in the browser here, when VS Code runs on another Mac.
-    var browserURL: URL? { localPort == nil ? nil : URL(string: url) }
+    /// Only a page on this Mac (the forwarded port) is opened.
+    var browserURL: URL? {
+        guard localPort != nil, let parsed = URL(string: url), parsed.scheme == "http",
+              let host = parsed.host?.lowercased(),
+              host == "127.0.0.1" || host == "localhost" || host.hasSuffix(".localhost") else { return nil }
+        return parsed
+    }
 }

@@ -160,7 +160,12 @@ impl Gateway {
         if !response.status().is_success() {
             bail!("HTTP {}", response.status());
         }
-        let body = response.into_body().collect().await?.to_bytes();
+        // A list of models is small; a server that sends more is not listed.
+        let body = http_body_util::Limited::new(response.into_body(), 4 * 1024 * 1024)
+            .collect()
+            .await
+            .map_err(|err| anyhow::anyhow!("reading the list of models: {err}"))?
+            .to_bytes();
         let value: Value = serde_json::from_slice(&body)?;
         Ok(value
             .get("data")
@@ -354,6 +359,16 @@ async fn forward_inner(gateway: Arc<Gateway>, request: Request) -> Result<Respon
             name.as_str(),
             "host" | "content-length" | "connection" | "transfer-encoding"
         ) {
+            continue;
+        }
+        // Keys and cookies the client sent were meant for the server it
+        // thought it was talking to, not for another machine's model server.
+        if matches!(route.backend, Backend::Remote { .. })
+            && matches!(
+                name.as_str(),
+                "authorization" | "x-api-key" | "api-key" | "proxy-authorization" | "cookie"
+            )
+        {
             continue;
         }
         builder = builder.header(name, value);

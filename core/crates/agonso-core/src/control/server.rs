@@ -555,6 +555,10 @@ async fn approve_on(
         Some(hash) => Some(hash),
         None => d.waiting_hash(body.machine.as_deref(), &body.path)?,
     };
+    // Without it the approval would be for whatever the file holds later.
+    if hash.is_none() {
+        return Err(anyhow::anyhow!("\"{}\" is not waiting for approval", body.path).into());
+    }
     let place = match body.machine.as_deref() {
         Some(machine) => format!("on \"{machine}\""),
         None => "on this Mac".to_string(),

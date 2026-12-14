@@ -12,14 +12,20 @@
  *   GET  /v1/mailbox/:nameplate?side=host|guest     WebSocket upgrade into the mailbox
  */
 
+import { allow, Limiter, type LimiterEnv } from "./limiter";
 import { Mailbox } from "./mailbox";
 import { json } from "./util";
 
-export { Mailbox };
+export { Limiter, Mailbox };
 
-export interface Env {
+export interface Env extends LimiterEnv {
   MAILBOX: DurableObjectNamespace;
 }
+
+/** Pairing attempts per client address in WINDOW_MS: showing a code, and typing one in. */
+const HOST_LIMIT = 30;
+const GUEST_LIMIT = 12;
+const WINDOW_MS = 10 * 60 * 1000;
 
 const VERSION = "0.2.0";
 const NAMEPLATE_RE = /^[0-9]{2,8}$/;
@@ -46,6 +52,11 @@ export default {
       }
       if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
         return json({ error: "expected websocket upgrade" }, 426);
+      }
+      // Opening codes costs nothing and typing one in burns it: without a limit one
+      // client could hold or burn every nameplate, or keep guessing.
+      if (!(await allow(env, request, `mailbox:${side}`, side === "host" ? HOST_LIMIT : GUEST_LIMIT, WINDOW_MS))) {
+        return json({ error: "too many pairing attempts; try again in a few minutes" }, 429, { "retry-after": "600" });
       }
       // One Durable Object per nameplate gives strong consistency for free.
       const id = env.MAILBOX.idFromName(`nameplate:${nameplate}`);

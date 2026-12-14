@@ -65,12 +65,19 @@ async fn handle(
     let Some(host) = header(&head, "host") else {
         return respond(&mut socket, 400, "missing Host header").await;
     };
-    // A web page of another site may link to a service, not call it.
+    // A web page of another site may link to a service, not call it. A link
+    // is a GET: a form of another site posting here (its body could be
+    // commands for a service that is not a web server) is not one.
+    let method = String::from_utf8_lossy(&head)
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
     if crate::util::from_foreign_page(
         header(&head, "origin").as_deref(),
         header(&head, "sec-fetch-site").as_deref(),
         header(&head, "sec-fetch-mode").as_deref(),
-        true,
+        matches!(method.as_str(), "GET" | "HEAD"),
     ) {
         return respond(
             &mut socket,
@@ -104,9 +111,39 @@ async fn handle(
             .await;
         }
     };
-    remote.write_all(&head).await?;
+    remote.write_all(&one_request(&head)).await?;
     pipe(socket, remote).await?;
     Ok(())
+}
+
+/// The request head with `Connection: close`, unless it asks for an upgrade
+/// (WebSocket). Only the first request of a connection is checked above; this
+/// way there is no second one on the same connection that nobody looked at.
+fn one_request(head: &[u8]) -> Vec<u8> {
+    if header(head, "upgrade").is_some() {
+        return head.to_vec();
+    }
+    let Some(end) = head.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return head.to_vec();
+    };
+    let (lines, rest) = (&head[..end], &head[end + 4..]);
+    let mut out = Vec::with_capacity(head.len() + 24);
+    for (index, line) in lines.split(|b| *b == b'\n').enumerate() {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let name = line.split(|b| *b == b':').next().unwrap_or_default();
+        if index > 0
+            && (name.eq_ignore_ascii_case(b"connection")
+                || name.eq_ignore_ascii_case(b"keep-alive")
+                || name.eq_ignore_ascii_case(b"proxy-connection"))
+        {
+            continue;
+        }
+        out.extend_from_slice(line);
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"Connection: close\r\n\r\n");
+    out.extend_from_slice(rest);
+    out
 }
 
 fn header(head: &[u8], wanted: &str) -> Option<String> {
@@ -162,6 +199,18 @@ async fn respond(socket: &mut TcpStream, status: u16, body: &str) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_request_per_connection_unless_upgrading() {
+        let head = b"GET /x HTTP/1.1\r\nHost: web.studio.localhost\r\nConnection: keep-alive\r\nAccept: */*\r\n\r\nbody";
+        let out = String::from_utf8(one_request(head)).unwrap();
+        assert_eq!(
+            out,
+            "GET /x HTTP/1.1\r\nHost: web.studio.localhost\r\nAccept: */*\r\nConnection: close\r\n\r\nbody"
+        );
+        let ws = b"GET /hmr HTTP/1.1\r\nHost: web.studio.localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
+        assert_eq!(one_request(ws), ws.to_vec());
+    }
 
     #[test]
     fn parses_hosts() {

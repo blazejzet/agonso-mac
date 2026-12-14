@@ -2,12 +2,14 @@ import Foundation
 
 /// Finds the `agonso` command line binary (which also runs the daemon).
 ///
-/// Search order:
-/// 1. `$AGONSO_BIN` (explicit override, useful in development);
-/// 2. inside the app bundle: `Contents/Helpers/agonso` (current layout), `Contents/Resources/agonso`
-///    (older builds), or next to the app executable;
-/// 3. `$PATH` plus the usual install locations (`/opt/homebrew/bin`, `/usr/local/bin`, `~/.cargo/bin`);
-/// 4. development builds: `core/target/{release,debug}/agonso` in a parent directory of the app.
+/// A released app runs only the binary inside its own bundle (`Contents/Helpers/agonso`, or where
+/// older builds had it): that one is covered by the app's signature. Nothing outside the bundle
+/// can take its place, whatever the environment or `PATH` says.
+///
+/// Development builds also look, in this order, at:
+/// 1. `$AGONSO_BIN` (explicit override), before the bundle;
+/// 2. `$PATH` plus the usual install locations (`/opt/homebrew/bin`, `/usr/local/bin`, `~/.cargo/bin`);
+/// 3. `core/target/{release,debug}/agonso` in a parent directory of the app.
 enum BinaryLocator {
     static let binaryName = "agonso"
 
@@ -19,9 +21,11 @@ enum BinaryLocator {
     /// All candidate locations, in priority order (existence not checked).
     static func candidates(environment: [String: String]) -> [URL] {
         var result: [URL] = []
+        #if DEBUG
         if let explicit = environment["AGONSO_BIN"], !explicit.isEmpty {
             result.append(URL(fileURLWithPath: (explicit as NSString).expandingTildeInPath))
         }
+        #endif
         let contents = Bundle.main.bundleURL.appendingPathComponent("Contents")
         result.append(contents.appendingPathComponent("Helpers").appendingPathComponent(binaryName))
         if let resource = Bundle.main.resourceURL {
@@ -31,6 +35,7 @@ enum BinaryLocator {
             result.append(executableDir.appendingPathComponent(binaryName))
         }
 
+        #if DEBUG
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         var searchPath = (environment["PATH"] ?? "").split(separator: ":").map(String.init)
         searchPath += ["/opt/homebrew/bin", "/usr/local/bin", "\(home)/.cargo/bin"]
@@ -40,6 +45,7 @@ enum BinaryLocator {
         }
 
         result += developmentCandidates()
+        #endif
         return result
     }
 
@@ -51,6 +57,7 @@ enum BinaryLocator {
         }
     }
 
+    #if DEBUG
     /// `core/target/{release,debug}/agonso` in any parent of the executable or the working directory.
     private static func developmentCandidates() -> [URL] {
         var roots: [URL] = []
@@ -73,6 +80,7 @@ enum BinaryLocator {
         }
         return result
     }
+    #endif
 
     /// An executable file that is not this app's own executable. (On case-insensitive
     /// volumes `Contents/MacOS/agonso` would otherwise resolve to `Agonso` itself.)

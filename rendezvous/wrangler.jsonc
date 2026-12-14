@@ -7,8 +7,15 @@
   "compatibility_date": "2025-09-01",
   // "routes": [{ "pattern": "rendezvous.example.com", "custom_domain": true }],
   "durable_objects": {
-    "bindings": [{ "name": "MAILBOX", "class_name": "Mailbox" }]
+    "bindings": [
+      { "name": "MAILBOX", "class_name": "Mailbox" },
+      // One instance per client address: counts pairing attempts.
+      { "name": "LIMITER", "class_name": "Limiter" }
+    ]
   },
   // SQLite-backed Durable Objects are available on the Workers free plan.
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Mailbox"] }]
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["Mailbox"] },
+    { "tag": "v2", "new_sqlite_classes": ["Limiter"] }
+  ]
 }

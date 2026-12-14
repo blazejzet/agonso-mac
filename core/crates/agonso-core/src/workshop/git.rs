@@ -103,7 +103,39 @@ pub fn sync(
     }
 
     git.run(&["add", "-A"])?;
-    for path in withheld {
+    // Out of the repository: what the workshop holds back, hidden files (the
+    // workshop does not sync them, so nothing has looked at them: `.env`,
+    // `.netrc`) also when an earlier version of Agonso committed them, and
+    // anything about to be committed that reads like a secret.
+    let mut out: Vec<String> = withheld.to_vec();
+    let tracked = git.output(&["ls-files", "-z"])?;
+    out.extend(
+        tracked
+            .split('\0')
+            // (git's own files, `.gitignore` and the like, are no secrets)
+            .filter(|p| {
+                p.split('/')
+                    .any(|part| part.starts_with('.') && !part.starts_with(".git"))
+            })
+            .map(str::to_string),
+    );
+    let scanner = super::scan::DefaultScanner::default();
+    let staged = git.output(&[
+        "diff",
+        "--cached",
+        "--name-only",
+        "--diff-filter=ACMR",
+        "-z",
+    ])?;
+    for path in staged.split('\0').filter(|p| !p.is_empty()) {
+        use super::scan::SecretScanner;
+        match std::fs::read(dir.join(path)) {
+            Ok(bytes) if scanner.scan(path, &bytes).is_none() => {}
+            // Unreadable counts as not checked.
+            _ => out.push(path.to_string()),
+        }
+    }
+    for path in &out {
         let spec = format!(":(literal){path}");
         git.run(&["rm", "-q", "--cached", "--ignore-unmatch", "--", &spec])?;
     }
@@ -158,7 +190,12 @@ pub fn sync(
 /// Keep Agonso's own folders and macOS litter out of the repository.
 fn exclude(dir: &Path) -> Result<()> {
     let file = dir.join(".git/info/exclude");
-    let wanted = [format!("/{}/", super::VERSIONS_DIR), ".DS_Store".into()];
+    // Hidden files are not part of the workshop (it never syncs them).
+    let wanted = [
+        format!("/{}/", super::VERSIONS_DIR),
+        ".DS_Store".into(),
+        ".*".into(),
+    ];
     let current = std::fs::read_to_string(&file).unwrap_or_default();
     let missing: Vec<&String> = wanted
         .iter()
@@ -192,6 +229,13 @@ impl Git<'_> {
             .arg("-C")
             .arg(self.dir)
             .args(["-c", "protocol.ext.allow=never", "-c", "core.quotepath=off"])
+            // The repository's own configuration must not run programs here.
+            .args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsmonitor=false",
+            ])
             .args(args)
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
@@ -342,5 +386,24 @@ mod tests {
         sync(&b, &remote, "main", "B", &[]).unwrap();
         assert!(a.join("tool.sh").exists());
         assert!(!b.join("tool.sh").exists());
+
+        // Hidden files and files that read like a secret stay out as well,
+        // also when nobody listed them.
+        std::fs::write(a.join(".env"), "PASSWORD=hunter2\n").unwrap();
+        std::fs::create_dir_all(a.join("conf")).unwrap();
+        std::fs::write(a.join("conf/.netrc"), "machine x login y password z\n").unwrap();
+        std::fs::write(
+            a.join("deploy.sh"),
+            "export SECRET_KEY=wJalrXUtnFEMIK7MDENGbPxRfiCYEXAMPLEKEY\n",
+        )
+        .unwrap();
+        std::fs::write(a.join("fine.md"), "nothing to see\n").unwrap();
+        sync(&a, &remote, "main", "A", &[]).unwrap();
+        sync(&b, &remote, "main", "B", &[]).unwrap();
+        assert!(b.join("fine.md").exists());
+        assert!(!b.join(".env").exists());
+        assert!(!b.join("conf/.netrc").exists());
+        assert!(!b.join("deploy.sh").exists());
+        assert!(a.join(".env").exists() && a.join("deploy.sh").exists());
     }
 }

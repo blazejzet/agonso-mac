@@ -15,7 +15,7 @@ use tracing::{debug, info, warn};
 use super::Daemon;
 use crate::{
     MachineId,
-    net::{Request, Response, read_frame, write_frame},
+    net::{Request, Response, write_frame},
     services::Visibility,
 };
 
@@ -37,12 +37,19 @@ impl Daemon {
         let Some(farewell) = log.and_then(|log| log.until_removal_of(&peer)) else {
             return false;
         };
+        // Machines that are not members get little: a few of these at a time
+        // for all of them together, and small requests only.
+        let Ok(_slot) = self.farewell_slots.try_acquire() else {
+            return false;
+        };
         let told = async {
             // Its first request may be anything (usually a status poll); only
             // the log request is answered. A few streams, then the door shuts.
             for _ in 0..4 {
                 let (mut send, mut recv) = conn.accept_bi().await.ok()?;
-                let request: Request = read_frame(&mut recv).await.ok()?;
+                let request: Request = crate::net::protocol::read_frame_max(&mut recv, 4096)
+                    .await
+                    .ok()?;
                 if !matches!(request, Request::Log) {
                     let _ = send.reset(403u32.into());
                     continue;
@@ -207,11 +214,16 @@ impl Daemon {
             }
         }
 
+        let any_gone = !gone.is_empty();
         for id in gone {
             info!(
                 "{} is not in the circle: closed its connections, forwards and mounts",
                 id.fmt_short()
             );
+        }
+        // Its SSH key leaves `authorized_keys` now, not at the next round.
+        if any_gone {
+            self.sync_ssh().await;
         }
     }
 }

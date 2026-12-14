@@ -509,7 +509,12 @@ pub fn default_target(
         && !rel
             .components()
             .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
-        && !rel.starts_with("Library")
+        // (the file system does not tell `library` from `Library`)
+        && !rel.components().next().is_some_and(|c| {
+            c.as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case("Library")
+        })
     {
         let same = home.join(rel);
         if usable(&same) {

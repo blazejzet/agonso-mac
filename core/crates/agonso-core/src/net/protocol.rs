@@ -174,9 +174,20 @@ impl Response {
 
     /// Turn `Error` into `Err`, pass everything else through.
     pub fn into_result(self) -> Result<Response> {
-        match self {
+        match self.cleaned() {
             Response::Error { message } => bail!("{message}"),
             other => Ok(other),
+        }
+    }
+
+    /// An error message is the other machine's text and ends up in this
+    /// machine's log and on its screen: one line, no control characters.
+    pub fn cleaned(self) -> Response {
+        match self {
+            Response::Error { message } => Response::Error {
+                message: crate::net::sanitize::clean_line(&message, 500),
+            },
+            other => other,
         }
     }
 }
@@ -246,12 +257,30 @@ pub async fn write_frame<W: AsyncWrite + Unpin, T: Serialize>(
 }
 
 pub async fn read_frame<R: AsyncRead + Unpin, T: DeserializeOwned>(reader: &mut R) -> Result<T> {
+    read_frame_max(reader, MAX_FRAME).await
+}
+
+/// [`read_frame`] with a smaller limit, for places where only small frames
+/// are expected. Memory is taken as the bytes arrive, not for the length the
+/// sender announces: a peer that announces a large frame and sends nothing
+/// costs nothing.
+pub async fn read_frame_max<R: AsyncRead + Unpin, T: DeserializeOwned>(
+    reader: &mut R,
+    max: usize,
+) -> Result<T> {
     let len = reader.read_u32().await.context("reading frame length")? as usize;
-    if len > MAX_FRAME {
+    if len > max {
         bail!("frame too large: {len} bytes");
     }
-    let mut buf = vec![0u8; len];
-    reader.read_exact(&mut buf).await.context("reading frame")?;
+    let mut buf = Vec::with_capacity(len.min(64 * 1024));
+    reader
+        .take(len as u64)
+        .read_to_end(&mut buf)
+        .await
+        .context("reading frame")?;
+    if buf.len() != len {
+        bail!("frame cut short: {} of {len} bytes", buf.len());
+    }
     serde_json::from_slice(&buf).context("decoding frame")
 }
 

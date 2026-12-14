@@ -333,7 +333,17 @@ impl AdapterRegistry {
                 paths.insert(program.clone(), Some(program.clone()));
             }
         }
-        let names: Vec<&String> = programs.iter().filter(|p| !p.starts_with('/')).collect();
+        // The names go into a shell command: only plain program names are looked up.
+        let names: Vec<&String> = programs
+            .iter()
+            .filter(|p| !p.starts_with('/'))
+            .filter(|p| {
+                !p.is_empty()
+                    && !p.starts_with('-')
+                    && p.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'))
+            })
+            .collect();
         if !names.is_empty() {
             let script = names
                 .iter()

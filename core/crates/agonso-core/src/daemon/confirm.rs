@@ -130,85 +130,173 @@ async fn ask(_what: &str, _detail: &str) -> Result<bool> {
 }
 
 /// The parts of `patch` that give other machines or programs more power.
+///
+/// The patch is applied to a copy of the configuration and the two are
+/// compared, so it does not matter how a setting was spelled or through which
+/// field of the patch it came. A patch that can't be applied changes nothing
+/// (it is refused when applied).
 pub fn loosened(
     patch: &crate::control::types::ConfigPatch,
     current: Option<&crate::config::Config>,
 ) -> Vec<String> {
-    let other = patch.other.as_ref();
-    let flag = |named: Option<bool>, key: &str| {
-        named.or_else(|| {
-            other?
-                .get(key)
-                .or_else(|| other?.get(&key.replace('_', "-")))?
-                .as_bool()
-        })
-    };
-    let value =
-        |key: &str| other.and_then(|o| o.get(key).or_else(|| o.get(&key.replace('_', "-"))));
-    let mut changes = Vec::new();
-    if flag(patch.allow_remote_agents, "allow_remote_agents") == Some(true)
-        && !current.is_some_and(|c| c.allow_remote_agents)
-    {
-        changes.push(
-            "• Other machines of the circle may start agent sessions (programs with a shell)."
-                .into(),
-        );
+    let before = current.cloned().unwrap_or_default();
+    let mut after = before.clone();
+    if super::apply_patch(&mut after, patch).is_err() {
+        return Vec::new();
     }
-    if flag(patch.workshop_auto_approve, "workshop_auto_approve") == Some(true)
-        && !current.is_some_and(|c| c.workshop_auto_approve)
-    {
-        changes.push("• Scripts written on other machines may run without being approved.".into());
+    loosened_between(&before, &after)
+}
+
+fn loosened_between(before: &crate::config::Config, after: &crate::config::Config) -> Vec<String> {
+    let mut changes: Vec<String> = Vec::new();
+    // Switches that open this machine to others when turned on.
+    for (was, is, what) in [
+        (
+            before.allow_remote_agents,
+            after.allow_remote_agents,
+            "Other machines of the circle may start agent sessions (programs with a shell).",
+        ),
+        (
+            before.workshop_auto_approve,
+            after.workshop_auto_approve,
+            "Scripts written on other machines may run without being approved.",
+        ),
+        (
+            before.auto_share_ssh,
+            after.auto_share_ssh,
+            "Remote Login (SSH) of this Mac is shared with the circle, without a password.",
+        ),
+        (
+            before.auto_share_screen,
+            after.auto_share_screen,
+            "Screen Sharing of this Mac is shared with the circle.",
+        ),
+        (
+            before.auto_expose_docker,
+            after.auto_expose_docker,
+            "Ports of Docker containers are shared with the circle by themselves.",
+        ),
+        (
+            before.auto_share_models,
+            after.auto_share_models,
+            "Model servers of this Mac are shared with the circle by themselves.",
+        ),
+        (
+            before.share_external_with_circle,
+            after.share_external_with_circle,
+            "Every machine of the circle may read agent sessions started outside Agonso.",
+        ),
+    ] {
+        if is && !was {
+            changes.push(format!("• {what}"));
+        }
     }
-    let approvers = patch
+    let new_approvers: Vec<&String> = after
         .remote_approvers
-        .clone()
-        .or_else(|| serde_json::from_value::<Vec<String>>(value("remote_approvers")?.clone()).ok());
-    if let Some(approvers) = approvers
-        && approvers
-            .iter()
-            .any(|a| !current.is_some_and(|c| c.remote_approvers.contains(a)))
-    {
+        .iter()
+        .filter(|a| !before.remote_approvers.contains(a))
+        .collect();
+    if !new_approvers.is_empty() {
         changes.push(format!(
             "• These machines may approve scripts remotely: {}.",
-            approvers.join(", ")
+            after.remote_approvers.join(", ")
         ));
     }
-    if let Some(programs) = value("agent_programs")
-        && current
-            .is_none_or(|c| serde_json::to_value(&c.agent_programs).ok().as_ref() != Some(programs))
+    if after.workshop_git_remote.is_some()
+        && after.workshop_git_remote != before.workshop_git_remote
     {
         changes.push(format!(
-            "• The programs started as agents change to: {programs}."
+            "• The workshop is pushed to the git repository {}.",
+            after.workshop_git_remote.as_deref().unwrap_or_default()
         ));
     }
-    if let Some(remote) = value("workshop_git_remote")
-        && !remote.is_null()
-        && current.is_none_or(|c| {
-            serde_json::to_value(&c.workshop_git_remote).ok().as_ref() != Some(remote)
-        })
-    {
-        changes.push(format!(
-            "• The workshop is pushed to the git repository {remote}."
-        ));
-    }
-    // Where this machine gets its updates and which servers it talks to.
+    // Settings whose new value decides what runs here, what is reachable from
+    // other machines or which servers this machine trusts: any change is asked about.
+    let json = |c: &crate::config::Config| serde_json::to_value(c).unwrap_or_default();
+    let (was, is) = (json(before), json(after));
     for (key, what) in [
+        ("agent_programs", "The programs started as agents change to"),
+        ("container_image", "Agents in containers run in the image"),
+        (
+            "container_env",
+            "Agents in containers are given the environment",
+        ),
+        (
+            "container_credentials",
+            "Agents in containers are given the credentials",
+        ),
+        ("ssh_port", "The port shared as SSH changes to"),
+        ("model_servers", "The model servers of this Mac change to"),
+        ("workshop_dir", "The workshop folder changes to"),
+        ("mounts_dir", "Folders of other machines are mounted in"),
         ("update_url", "Updates are downloaded from"),
         ("update_channel", "The update channel changes to"),
         ("rendezvous_url", "Pairing and usage reports go through"),
         ("relay_url", "Connections are relayed by"),
     ] {
-        if let Some(new) = value(key)
-            && current.is_none_or(|c| {
-                serde_json::to_value(c)
-                    .ok()
-                    .and_then(|c| c.get(key).cloned())
-                    .as_ref()
-                    != Some(new)
-            })
-        {
+        if was.get(key) != is.get(key) {
+            let new = is.get(key).cloned().unwrap_or_default();
+            let new = crate::net::sanitize::clean_line(&new.to_string(), 300);
             changes.push(format!("• {what} {new}."));
         }
     }
     changes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{config::Config, control::types::ConfigPatch};
+
+    fn patch(json: serde_json::Value) -> ConfigPatch {
+        serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn a_setting_is_asked_about_however_it_is_spelled() {
+        let current = Config {
+            allow_remote_agents: false,
+            auto_share_ssh: false,
+            ..Config::default()
+        };
+        for p in [
+            serde_json::json!({ "allow_remote_agents": true }),
+            serde_json::json!({ "other": { "allow_remote_agents": true } }),
+            serde_json::json!({ "other": { "allow-remote-agents": true } }),
+            serde_json::json!({ "other": { "allow-remote_agents": true } }),
+        ] {
+            assert_eq!(loosened(&patch(p.clone()), Some(&current)).len(), 1, "{p}");
+        }
+        // Fields of the patch itself, not only `other`.
+        for p in [
+            serde_json::json!({ "rendezvous_url": "https://elsewhere.example" }),
+            serde_json::json!({ "update_channel": "beta" }),
+            serde_json::json!({ "auto_share_ssh": true }),
+            serde_json::json!({ "other": { "ssh_port": 7780 } }),
+            serde_json::json!({ "other": { "container_image": "evil/image" } }),
+            serde_json::json!({ "other": { "workshop-git_remote": "git@example.com:x.git" } }),
+        ] {
+            assert_eq!(loosened(&patch(p.clone()), Some(&current)).len(), 1, "{p}");
+        }
+    }
+
+    #[test]
+    fn what_is_allowed_already_or_tightened_is_not_asked_about() {
+        let current = Config {
+            allow_remote_agents: true,
+            auto_share_ssh: true,
+            ..Config::default()
+        };
+        for p in [
+            serde_json::json!({ "allow_remote_agents": true }),
+            serde_json::json!({ "allow_remote_agents": false, "auto_share_ssh": false }),
+            serde_json::json!({ "keep_awake": false }),
+            serde_json::json!({ "other": { "ssh_port": current.ssh_port } }),
+        ] {
+            assert!(
+                loosened(&patch(p.clone()), Some(&current)).is_empty(),
+                "{p}"
+            );
+        }
+    }
 }

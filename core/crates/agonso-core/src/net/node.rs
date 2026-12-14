@@ -184,7 +184,7 @@ impl Node {
                     .write_all(payload)
                     .await?;
             }
-            let response: Response = read_frame(&mut recv).await?;
+            let response: Response = read_frame::<_, Response>(&mut recv).await?.cleaned();
             Ok::<_, anyhow::Error>((send, recv, response))
         };
         match attempt(self.connection(peer).await?).await {

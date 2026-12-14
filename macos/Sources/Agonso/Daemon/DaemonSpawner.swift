@@ -35,7 +35,7 @@ enum DaemonSpawner {
             _ = unsafeBitCast(symbol, to: Disclaim.self)(&attr, 1)
         }
         posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0)
-        posix_spawn_file_actions_addopen(&actions, 1, log.path, O_WRONLY | O_APPEND | O_CREAT, 0o644)
+        posix_spawn_file_actions_addopen(&actions, 1, log.path, O_WRONLY | O_APPEND | O_CREAT, 0o600)
         posix_spawn_file_actions_adddup2(&actions, 1, 2)
 
         let argv = ([binary.path] + arguments).map { strdup($0) } + [nil]

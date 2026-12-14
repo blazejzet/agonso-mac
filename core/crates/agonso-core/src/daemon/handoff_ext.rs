@@ -68,7 +68,9 @@ impl Daemon {
             // Asking for work to come here: remember it, so the delivery is
             // accepted as ours (see `handoff_receive`). Forgotten when the
             // request ends, however it ends.
-            let _expected = (to == self.id()).then(|| ExpectedHandoff::new(self, source));
+            let with_agent = handoff.session.is_some() || handoff.adapter.is_some();
+            let _expected =
+                (to == self.id()).then(|| ExpectedHandoff::new(self, source, with_agent));
             let (mut send, mut recv) = self
                 .node
                 .open_stream(source, &Request::HandoffStart(handoff))
@@ -81,6 +83,9 @@ impl Daemon {
                 Response::HandoffDone(result) => {
                     // The project name becomes a folder name when it is mounted.
                     crate::services::validate_label(&result.project)?;
+                    if let Some(session) = &result.session {
+                        self.started_remote.add(result.machine, &session.id);
+                    }
                     result
                 }
                 other => bail!("unexpected response {other:?}"),
@@ -363,12 +368,18 @@ impl Daemon {
         // Bringing work back that this machine moved away doesn't need remote
         // agents enabled, but only when this machine asked for it just now:
         // `requested_by` is the sender's word, the pending request is ours.
-        let asked = self
+        let expected = self
             .handoff_expected
             .lock()
             .unwrap()
             .get(&peer)
-            .is_some_and(|until| *until > std::time::Instant::now());
+            .copied()
+            .filter(|(until, _)| *until > std::time::Instant::now());
+        let asked = expected.is_some();
+        // An agent comes along only if this machine asked for one (a session,
+        // or an agent to start), or lets other machines start agents anyway.
+        let agent_wanted =
+            expected.is_some_and(|(_, agent)| agent) || self.config().allow_remote_agents;
         let bring_back = asked
             && offer.requested_by == self.id()
             && offer.target_path.as_ref().is_some_and(|path| {
@@ -519,7 +530,7 @@ impl Daemon {
         // Resume the agent.
         let mut session = None;
         let mut resumed = false;
-        if let Some(agent) = &offer.agent {
+        if let Some(agent) = offer.agent.as_ref().filter(|_| agent_wanted) {
             let adapter = adapter
                 .as_ref()
                 .with_context(|| format!("{} is not available on this machine", agent.adapter))?;
@@ -607,12 +618,12 @@ struct ExpectedHandoff<'a> {
 }
 
 impl<'a> ExpectedHandoff<'a> {
-    fn new(daemon: &'a Daemon, source: MachineId) -> Self {
+    fn new(daemon: &'a Daemon, source: MachineId, agent: bool) -> Self {
         daemon
             .handoff_expected
             .lock()
             .unwrap()
-            .insert(source, std::time::Instant::now() + RECEIVE_TIMEOUT);
+            .insert(source, (std::time::Instant::now() + RECEIVE_TIMEOUT, agent));
         Self { daemon, source }
     }
 }

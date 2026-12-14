@@ -476,7 +476,9 @@ impl Place {
 }
 
 fn permissions(mode: u32) -> Mode {
-    Mode::from_bits_truncate((mode & 0o7777) as _)
+    // Read, write and execute bits only: another machine does not set
+    // set-user-id, set-group-id or sticky bits on this one.
+    Mode::from_bits_truncate((mode & 0o777) as _)
 }
 
 // The field types differ between systems.

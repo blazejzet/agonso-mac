@@ -70,6 +70,10 @@ impl Daemon {
         let machine = self.resolve_machine(&request.machine)?;
         let path = request.path.trim().to_string();
         ensure!(!path.is_empty(), "say which folder to open");
+        ensure!(
+            path.starts_with('/') || path.starts_with('~'),
+            "give the folder's full path"
+        );
         if machine == self.id() {
             // This Mac: the desktop app.
             let status = tokio::process::Command::new("/usr/bin/open")

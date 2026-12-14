@@ -21,7 +21,7 @@ impl Default for DefaultScanner {
         let rules: &[(&str, &str)] = &[
             (
                 "private key",
-                r"-----BEGIN ((RSA|EC|DSA|OPENSSH|PGP) )?PRIVATE KEY( BLOCK)?-----",
+                r"-----BEGIN ((RSA|EC|DSA|OPENSSH|PGP|ENCRYPTED|ED25519) )?PRIVATE KEY( BLOCK)?-----",
             ),
             ("AWS access key", r"\b(AKIA|ASIA)[0-9A-Z]{16}\b"),
             (
@@ -40,6 +40,12 @@ impl Default for DefaultScanner {
             (
                 "hard-coded credential",
                 r#"(?i)\b(api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|password|passwd)\b\s*[:=]\s*["'][^"'\s$]{12,}["']"#,
+            ),
+            // The same without quotes, as in shell scripts and env files
+            // (a value taken from a variable or a command is not one).
+            (
+                "hard-coded credential",
+                r#"(?im)\b(api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|password|passwd)\b=[A-Za-z0-9_\-+/=.]{16,}\s*$"#,
             ),
         ];
         Self {
@@ -97,5 +103,18 @@ mod tests {
         assert!(s.scan("x/server.pem", b"whatever").is_some());
         assert!(s.scan("tool.sh", b"#!/bin/sh\necho $API_KEY\n").is_none());
         assert!(s.scan("notes.md", b"password: see 1password").is_none());
+        assert!(
+            s.scan("run.sh", b"export API_KEY=abcdef1234567890xyzQ\n./go\n")
+                .is_some()
+        );
+        assert!(s.scan("run.sh", b"PASSWORD=$(pass show x)\n").is_none());
+        assert!(s.scan("run.sh", b"PASSWORD=${PASSWORD}\n").is_none());
+        assert!(
+            s.scan(
+                "k",
+                concat!("-----BEGIN ENCRYPTED ", "PRIVATE KEY-----").as_bytes()
+            )
+            .is_some()
+        );
     }
 }

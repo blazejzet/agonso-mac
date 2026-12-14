@@ -140,6 +140,36 @@ pub fn validate_label(name: &str) -> Result<()> {
 pub struct ServiceRegistry {
     path: PathBuf,
     services: Arc<RwLock<Vec<ServiceInfo>>>,
+    /// Agonso's own local ports: never a service, whoever asks (see [`check_exposable`]).
+    reserved: Arc<RwLock<Vec<u16>>>,
+}
+
+/// Agonso's own ports are not services: the control API gives full control of
+/// this machine, and the proxy and model gateway would let another machine
+/// act from here. Link-local addresses (cloud metadata) are refused too.
+/// An IPv4 address written as IPv6 (`::ffff:127.0.0.1`) is the IPv4 address.
+pub fn check_exposable(own: &[u16], host: &str, port: u16) -> Result<()> {
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    let address = host
+        .parse::<std::net::IpAddr>()
+        .ok()
+        .map(|a| a.to_canonical());
+    let local = host.eq_ignore_ascii_case("localhost")
+        || address.is_some_and(|a| a.is_loopback() || a.is_unspecified());
+    anyhow::ensure!(
+        !(local && port != 0 && own.contains(&port)),
+        "port {port} is Agonso's own and can't be shared as a service"
+    );
+    let link_local = match address {
+        Some(std::net::IpAddr::V4(a)) => a.is_link_local(),
+        Some(std::net::IpAddr::V6(a)) => (a.segments()[0] & 0xffc0) == 0xfe80,
+        None => false,
+    };
+    anyhow::ensure!(
+        !link_local,
+        "{host} is a link-local address and can't be shared as a service"
+    );
+    Ok(())
 }
 
 impl ServiceRegistry {
@@ -148,7 +178,25 @@ impl ServiceRegistry {
         Ok(Self {
             path,
             services: Arc::new(RwLock::new(services)),
+            reserved: Arc::default(),
         })
+    }
+
+    /// Set Agonso's own ports. Services already registered on them are dropped.
+    pub fn reserve(&self, ports: &[u16]) {
+        *self.reserved.write().unwrap() = ports.iter().copied().filter(|p| *p != 0).collect();
+        let before = self.services.read().unwrap().len();
+        self.services
+            .write()
+            .unwrap()
+            .retain(|s| check_exposable(ports, &s.host, s.port).is_ok());
+        if self.services.read().unwrap().len() != before {
+            let _ = self.save();
+        }
+    }
+
+    fn check(&self, service: &ServiceInfo) -> Result<()> {
+        check_exposable(&self.reserved.read().unwrap(), &service.host, service.port)
     }
 
     pub fn list(&self) -> Vec<ServiceInfo> {
@@ -176,6 +224,7 @@ impl ServiceRegistry {
     pub fn expose(&self, service: ServiceInfo) -> Result<ServiceInfo> {
         validate_service_name(&service.name)?;
         service.target()?;
+        self.check(&service)?;
         {
             let mut services = self.services.write().unwrap();
             services.retain(|s| s.name != service.name);
@@ -198,6 +247,7 @@ impl ServiceRegistry {
                 .collect();
             for service in services {
                 if validate_service_name(&service.name).is_ok()
+                    && self.check(&service).is_ok()
                     && !next.iter().any(|s| s.name == service.name)
                 {
                     next.push(service);

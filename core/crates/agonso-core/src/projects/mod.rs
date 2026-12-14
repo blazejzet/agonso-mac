@@ -276,7 +276,7 @@ pub fn check_shareable(path: &Path, home: Option<&Path>, own: &[PathBuf]) -> Res
             && let Some(std::path::Component::Normal(first)) = rel.components().next()
         {
             let first = first.to_string_lossy();
-            if first.starts_with('.') || first == "Library" {
+            if first.starts_with('.') || first.eq_ignore_ascii_case("Library") {
                 return refuse("settings and keys of your programs live there");
             }
         }

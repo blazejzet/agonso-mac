@@ -137,13 +137,19 @@ pub struct Daemon {
     pairings: Mutex<HashMap<String, PairingJob>>,
     /// Machines this one asked to send work here (`move_work`), and until
     /// when: only those may deliver without "accept agent sessions".
-    handoff_expected: Mutex<HashMap<MachineId, std::time::Instant>>,
+    /// Work this machine asked another one to send here: until when, and
+    /// whether an agent was asked to come with it.
+    handoff_expected: Mutex<HashMap<MachineId, (std::time::Instant, bool)>>,
     /// Questions asked on this Mac's screen (`confirm.rs`).
     confirm_gate: confirm::ConfirmGate,
     /// Connections other machines opened to this one (`membership.rs`).
     inbound: Mutex<Vec<(MachineId, Connection)>>,
     /// When each member last renamed itself (every rename is a log entry).
     renamed_at: Mutex<HashMap<MachineId, std::time::Instant>>,
+    /// Sessions this machine started on other machines (see `automation`).
+    started_remote: automation::StartedRemote,
+    /// How many removed machines are told so at once (see `serve_farewell`).
+    farewell_slots: tokio::sync::Semaphore,
     workshop_sync: tokio::sync::Mutex<()>,
     /// One git round at a time; the last round's result.
     workshop_git_lock: tokio::sync::Mutex<()>,
@@ -253,6 +259,7 @@ impl Daemon {
         ));
 
         Ok(Arc::new(Self {
+            started_remote: automation::StartedRemote::load(&paths.home),
             paths,
             config: RwLock::new(config),
             key,
@@ -274,6 +281,7 @@ impl Daemon {
             confirm_gate: Default::default(),
             inbound: Mutex::new(Vec::new()),
             renamed_at: Mutex::new(HashMap::new()),
+            farewell_slots: tokio::sync::Semaphore::new(8),
             workshop_sync: tokio::sync::Mutex::new(()),
             workshop_git_lock: tokio::sync::Mutex::new(()),
             workshop_git: Mutex::new(None),
@@ -336,6 +344,16 @@ impl Daemon {
 
         let listener = crate::control::server::bind(self.config().control_port).await?;
         let port = listener.local_addr()?.port();
+        // The port actually bound counts (it may be a free one, not the configured).
+        {
+            let config = self.config();
+            self.services.reserve(&[
+                port,
+                config.control_port,
+                config.proxy_port,
+                config.models_port,
+            ]);
+        }
         let control = ControlInfo {
             port,
             token: self.token.clone(),
@@ -951,7 +969,10 @@ impl Daemon {
         mut send: SendStream,
         mut recv: RecvStream,
     ) -> Result<()> {
-        let request: Request = read_frame(&mut recv).await?;
+        // A stream that is opened and then says nothing is dropped.
+        let request: Request = tokio::time::timeout(Duration::from_secs(30), read_frame(&mut recv))
+            .await
+            .map_err(|_| anyhow!("no request arrived"))??;
         let _ = send.set_priority(request.priority());
         self.mark_seen(peer);
         match request {
@@ -1012,7 +1033,12 @@ impl Daemon {
                 };
                 write_frame(&mut send, &response).await?;
             }
-            Request::WorkshopFile { path, hash } => match self.workshop.read_for_peer(&path, &hash)
+            Request::WorkshopFile { path, hash } => match self
+                .config()
+                .workshop_enabled
+                .then_some(())
+                .context("the workshop is turned off on this machine")
+                .and_then(|_| self.workshop.read_for_peer(&path, &hash))
             {
                 Ok(bytes) => {
                     write_frame(&mut send, &Response::Ok).await?;
@@ -1720,7 +1746,11 @@ impl Daemon {
                 .request(machine, &Request::AgentStart(start))
                 .await?
             {
-                Response::AgentStarted(info) => crate::net::sanitize::checked_session(info)?,
+                Response::AgentStarted(info) => {
+                    let info = crate::net::sanitize::checked_session(info)?;
+                    self.started_remote.add(machine, &info.id);
+                    info
+                }
                 other => bail!("unexpected response {other:?}"),
             }
         };
@@ -1828,112 +1858,8 @@ impl Daemon {
                 config.machine_name = name.clone();
                 stored.machine_name = name.clone();
             }
-            if let Some(allow) = patch.allow_remote_agents {
-                config.allow_remote_agents = allow;
-                stored.allow_remote_agents = allow;
-            }
-            if let Some(url) = patch.rendezvous_url {
-                config.rendezvous_url = url.clone();
-                stored.rendezvous_url = url;
-            }
-            if let Some(approvers) = patch.remote_approvers {
-                config.remote_approvers = approvers.clone();
-                stored.remote_approvers = approvers;
-            }
-            if let Some(on) = patch.auto_forward_session_ports {
-                config.auto_forward_session_ports = on;
-                stored.auto_forward_session_ports = on;
-            }
-            if let Some(on) = patch.auto_expose_docker {
-                config.auto_expose_docker = on;
-                stored.auto_expose_docker = on;
-            }
-            if let Some(on) = patch.auto_mount_projects {
-                config.auto_mount_projects = on;
-                stored.auto_mount_projects = on;
-            }
-            if let Some(on) = patch.auto_share_screen {
-                config.auto_share_screen = on;
-                stored.auto_share_screen = on;
-            }
-            if let Some(other) = &patch.other {
-                *config = merge_settings(&config, other)?;
-                stored = merge_settings(&stored, other)?;
-            }
-            if let Some(on) = patch.auto_share_models {
-                config.auto_share_models = on;
-                stored.auto_share_models = on;
-            }
-            if let Some(on) = patch.workshop_auto_approve {
-                config.workshop_auto_approve = on;
-                stored.workshop_auto_approve = on;
-            }
-            if let Some(on) = patch.keep_awake {
-                config.keep_awake = on;
-                stored.keep_awake = on;
-            }
-            if let Some(on) = patch.external_sessions {
-                config.external_sessions = on;
-                stored.external_sessions = on;
-            }
-            if let Some(on) = patch.share_external_with_controller {
-                config.share_external_with_controller = on;
-                stored.share_external_with_controller = on;
-            }
-            if let Some(on) = patch.share_external_with_circle {
-                config.share_external_with_circle = on;
-                stored.share_external_with_circle = on;
-            }
-            if let Some(on) = patch.auto_share_ssh {
-                config.auto_share_ssh = on;
-                stored.auto_share_ssh = on;
-            }
-            if let Some(on) = patch.ssh_client_config {
-                config.ssh_client_config = on;
-                stored.ssh_client_config = on;
-            }
-            if let Some(on) = patch.auto_share_session_folders {
-                config.auto_share_session_folders = on;
-                stored.auto_share_session_folders = on;
-            }
-            if let Some(on) = patch.session_mcp {
-                config.session_mcp = on;
-                stored.session_mcp = on;
-            }
-            if let Some(on) = patch.integrate_agents {
-                config.integrate_agents = on;
-                stored.integrate_agents = on;
-            }
-            if let Some(ids) = patch.integrations_disabled {
-                config.integrations_disabled = ids.clone();
-                stored.integrations_disabled = ids;
-            }
-            if let Some(auto) = patch.vscode_extension_auto {
-                config.vscode_extension_auto = Some(auto);
-                stored.vscode_extension_auto = Some(auto);
-            }
-            if config.vscode_extension_auto == Some(true) && vscode_auto_before != Some(true) {
-                // Chosen now: a disconnect from before no longer applies.
-                let id = crate::integrations::VSCODE_EXTENSION;
-                config.integrations_disabled.retain(|d| d != id);
-                stored.integrations_disabled.retain(|d| d != id);
-            }
-            if let Some(auto) = patch.auto_update {
-                config.auto_update = auto;
-                stored.auto_update = auto;
-            }
-            if let Some(channel) = patch.update_channel {
-                let channel = channel.trim().to_lowercase();
-                ensure!(
-                    !channel.is_empty()
-                        && channel
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || c == '-'),
-                    "invalid update channel '{channel}'"
-                );
-                config.update_channel = channel.clone();
-                stored.update_channel = channel;
-            }
+            apply_patch(&mut config, &patch)?;
+            apply_patch(&mut stored, &patch)?;
             stored.save(&self.paths)?;
             config.clone()
         };
@@ -2188,27 +2114,122 @@ fn new_job_id() -> String {
 /// changed by hand in `config.json`: no program may turn the question off.
 const PROTECTED_SETTINGS: &[&str] = &["machine_name", "control_port", "confirm_on_screen"];
 
-/// Agonso's own ports are not services: the control API gives full control of
-/// this machine, and the proxy and model gateway would let another machine
-/// act from here. Link-local addresses (cloud metadata) are refused too.
 fn check_exposable(config: &Config, host: &str, port: u16) -> Result<()> {
-    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
-    let address = host.parse::<std::net::IpAddr>().ok();
-    let local = host.eq_ignore_ascii_case("localhost")
-        || address.is_some_and(|a| a.is_loopback() || a.is_unspecified());
     let own = [config.control_port, config.proxy_port, config.models_port];
+    crate::services::check_exposable(&own, host, port)
+}
+
+/// Apply `patch` to `config` (everything but the machine's name, which
+/// `patch_config` handles). Also used to see what a patch would change before
+/// it is applied ([`confirm::loosened`]): one function, so the question on
+/// screen and the change itself can't read a patch differently.
+pub(super) fn apply_patch(config: &mut Config, patch: &ConfigPatch) -> Result<()> {
+    let vscode_auto_before = config.vscode_extension_auto;
+    let rendezvous_before = config.rendezvous_url.clone();
+    if let Some(allow) = patch.allow_remote_agents {
+        config.allow_remote_agents = allow;
+    }
+    if let Some(url) = &patch.rendezvous_url {
+        config.rendezvous_url = url.clone();
+    }
+    if let Some(approvers) = &patch.remote_approvers {
+        config.remote_approvers = approvers.clone();
+    }
+    if let Some(on) = patch.auto_forward_session_ports {
+        config.auto_forward_session_ports = on;
+    }
+    if let Some(on) = patch.auto_expose_docker {
+        config.auto_expose_docker = on;
+    }
+    if let Some(on) = patch.auto_mount_projects {
+        config.auto_mount_projects = on;
+    }
+    if let Some(on) = patch.auto_share_screen {
+        config.auto_share_screen = on;
+    }
+    if let Some(other) = &patch.other {
+        *config = merge_settings(config, other)?;
+    }
+    if let Some(on) = patch.auto_share_models {
+        config.auto_share_models = on;
+    }
+    if let Some(on) = patch.workshop_auto_approve {
+        config.workshop_auto_approve = on;
+    }
+    if let Some(on) = patch.keep_awake {
+        config.keep_awake = on;
+    }
+    if let Some(on) = patch.external_sessions {
+        config.external_sessions = on;
+    }
+    if let Some(on) = patch.share_external_with_controller {
+        config.share_external_with_controller = on;
+    }
+    if let Some(on) = patch.share_external_with_circle {
+        config.share_external_with_circle = on;
+    }
+    if let Some(on) = patch.auto_share_ssh {
+        config.auto_share_ssh = on;
+    }
+    if let Some(on) = patch.ssh_client_config {
+        config.ssh_client_config = on;
+    }
+    if let Some(on) = patch.auto_share_session_folders {
+        config.auto_share_session_folders = on;
+    }
+    if let Some(on) = patch.session_mcp {
+        config.session_mcp = on;
+    }
+    if let Some(on) = patch.integrate_agents {
+        config.integrate_agents = on;
+    }
+    if let Some(ids) = &patch.integrations_disabled {
+        config.integrations_disabled = ids.clone();
+    }
+    if let Some(auto) = patch.vscode_extension_auto {
+        config.vscode_extension_auto = Some(auto);
+    }
+    if config.vscode_extension_auto == Some(true) && vscode_auto_before != Some(true) {
+        // Chosen now: a disconnect from before no longer applies.
+        let id = crate::integrations::VSCODE_EXTENSION;
+        config.integrations_disabled.retain(|d| d != id);
+    }
+    if let Some(auto) = patch.auto_update {
+        config.auto_update = auto;
+    }
+    if let Some(channel) = &patch.update_channel {
+        let channel = channel.trim().to_lowercase();
+        ensure!(
+            !channel.is_empty()
+                && channel
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-'),
+            "invalid update channel '{channel}'"
+        );
+        config.update_channel = channel;
+    }
+    // Pairing and usage reports are not sent in the clear (a server on this
+    // machine, for development, is the exception).
+    let rendezvous = config.rendezvous_url.trim();
+    let local = [
+        "http://127.0.0.1",
+        "http://localhost",
+        "ws://127.0.0.1",
+        "ws://localhost",
+    ]
+    .iter()
+    .any(|p| {
+        rendezvous
+            .strip_prefix(p)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with([':', '/']))
+    });
     ensure!(
-        !(local && port != 0 && own.contains(&port)),
-        "port {port} is Agonso's own and can't be shared as a service"
-    );
-    let link_local = match address {
-        Some(std::net::IpAddr::V4(a)) => a.is_link_local(),
-        Some(std::net::IpAddr::V6(a)) => (a.segments()[0] & 0xffc0) == 0xfe80,
-        None => false,
-    };
-    ensure!(
-        !link_local,
-        "{host} is a link-local address and can't be shared as a service"
+        config.rendezvous_url == rendezvous_before
+            || rendezvous.is_empty()
+            || rendezvous.starts_with("https://")
+            || rendezvous.starts_with("wss://")
+            || local,
+        "the rendezvous address must start with https://"
     );
     Ok(())
 }
@@ -2272,6 +2293,10 @@ mod settings_tests {
         assert!(check_exposable(&config, "localhost", config.proxy_port).is_err());
         assert!(check_exposable(&config, "[::1]", config.models_port).is_err());
         assert!(check_exposable(&config, "169.254.169.254", 80).is_err());
+        // An IPv4 address written as IPv6 is the same address.
+        assert!(check_exposable(&config, "::ffff:127.0.0.1", config.control_port).is_err());
+        assert!(check_exposable(&config, "[::ffff:0.0.0.0]", config.proxy_port).is_err());
+        assert!(check_exposable(&config, "::ffff:169.254.169.254", 80).is_err());
         let patch = serde_json::json!({"confirm_on_screen": false});
         assert!(merge_settings(&config, patch.as_object().unwrap()).is_err());
     }

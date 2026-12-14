@@ -222,14 +222,19 @@ impl Daemon {
                     continue;
                 }
                 if let Some(status) = &view.status {
+                    self.started_remote
+                        .keep(*id, status.sessions.iter().map(|s| s.id.as_str()));
                     for service in &status.services {
                         // Only what this feature is for: a port opened by a session
                         // that this machine started there. Anything else a machine
-                        // labels "session" is not forwarded by itself.
-                        let of_my_session = status
-                            .sessions
-                            .iter()
-                            .any(|s| s.started_by == me && s.ports.contains(&service.port));
+                        // labels "session" is not forwarded by itself. That this
+                        // machine started the session is not taken from the other
+                        // machine's word: this machine remembers what it started.
+                        let of_my_session = status.sessions.iter().any(|s| {
+                            s.started_by == me
+                                && s.ports.contains(&service.port)
+                                && self.started_remote.knows(*id, &s.id)
+                        });
                         if service.provider == SESSION_PROVIDER
                             && service.name == format!("port-{}", service.port)
                             && of_my_session
@@ -500,6 +505,78 @@ impl Daemon {
             .collect();
         if let Err(err) = self.services.sync_provider(DOCKER_AUTO_PROVIDER, services) {
             warn!("could not update Docker services: {err:#}");
+        }
+    }
+}
+
+/// The sessions this machine started on other machines, kept across restarts.
+/// Only their ports are forwarded here by themselves: a machine that merely
+/// says "you started this" gets nothing opened on this machine's localhost.
+pub(super) struct StartedRemote {
+    path: std::path::PathBuf,
+    sessions: std::sync::Mutex<std::collections::BTreeSet<(MachineId, String)>>,
+    /// Daemons before 0.6.16 kept no such list. The first time, sessions that
+    /// are already running are taken on the other machines' word for a moment,
+    /// so that an update does not close the forwards of work in progress.
+    learn_until: Option<std::time::Instant>,
+}
+
+impl StartedRemote {
+    pub(super) fn load(home: &std::path::Path) -> Self {
+        let path = home.join("started-sessions.json");
+        let stored = crate::util::read_json::<Vec<(MachineId, String)>>(&path).unwrap_or_default();
+        Self {
+            learn_until: stored
+                .is_none()
+                .then(|| std::time::Instant::now() + std::time::Duration::from_secs(120)),
+            sessions: std::sync::Mutex::new(stored.unwrap_or_default().into_iter().collect()),
+            path,
+        }
+    }
+
+    pub(super) fn add(&self, machine: MachineId, session: &str) {
+        let mut sessions = self.sessions.lock().unwrap();
+        if sessions.insert((machine, session.to_string())) {
+            self.save(&sessions);
+        }
+    }
+
+    fn knows(&self, machine: MachineId, session: &str) -> bool {
+        if self
+            .sessions
+            .lock()
+            .unwrap()
+            .contains(&(machine, session.to_string()))
+        {
+            return true;
+        }
+        if self
+            .learn_until
+            .is_some_and(|until| std::time::Instant::now() < until)
+        {
+            self.add(machine, session);
+            return true;
+        }
+        false
+    }
+
+    /// Forget the sessions of `machine` that it no longer lists.
+    fn keep<'a>(&self, machine: MachineId, listed: impl Iterator<Item = &'a str>) {
+        let listed: std::collections::BTreeSet<&str> = listed.collect();
+        let mut sessions = self.sessions.lock().unwrap();
+        let before = sessions.len();
+        sessions.retain(|(m, id)| *m != machine || listed.contains(id.as_str()));
+        if sessions.len() != before {
+            self.save(&sessions);
+        }
+    }
+
+    fn save(&self, sessions: &std::collections::BTreeSet<(MachineId, String)>) {
+        let list: Vec<&(MachineId, String)> = sessions.iter().collect();
+        if let Ok(bytes) = serde_json::to_vec(&list)
+            && let Err(err) = crate::util::write_private_atomic(&self.path, &bytes)
+        {
+            tracing::warn!("saving the list of started sessions: {err:#}");
         }
     }
 }

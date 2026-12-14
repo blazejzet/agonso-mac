@@ -63,8 +63,10 @@ struct UpdateStatus: Codable, Sendable, Hashable {
         }
     }
 
-    /// The URL of `downloadPage`, if it parses.
-    var downloadPageURL: URL? { downloadPage.flatMap(URL.init(string:)) }
+    /// The URL of `downloadPage`, if it is a web page (nothing else is opened).
+    var downloadPageURL: URL? {
+        downloadPage.flatMap(URL.init(string:)).flatMap { $0.scheme == "https" ? $0 : nil }
+    }
 }
 
 /// How Agonso is installed and whether it can replace itself (Rust `UpdateInstall`).

@@ -78,6 +78,10 @@ impl Daemon {
         let dir = self.workshop.dir().to_path_buf();
         let machine = config.machine_name.clone();
         let (r, b) = (remote.clone(), branch.clone());
+        // Look at the files first: one written a moment ago may be a secret.
+        if let Err(err) = self.workshop.scan() {
+            tracing::warn!("workshop scan before the git round: {err:#}");
+        }
         let withheld: Vec<String> = self
             .workshop
             .blocked()
