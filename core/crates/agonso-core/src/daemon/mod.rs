@@ -1298,13 +1298,13 @@ impl Daemon {
                 Vec::new()
             },
             accepts_approvals_from_you: self.accepts_approvals_from(&peer),
-            device_kind: if cfg!(target_os = "ios") {
+            device_kind: if cfg!(any(target_os = "ios", target_os = "tvos")) {
                 "mobile".into()
             } else {
                 "desktop".into()
             },
             projects: self.projects.visible_to(&peer),
-            ssh: (cfg!(not(target_os = "ios")) && self.is_member(&peer))
+            ssh: (cfg!(not(any(target_os = "ios", target_os = "tvos"))) && self.is_member(&peer))
                 .then(|| self.ssh_peer_info()),
         }
     }
@@ -1938,7 +1938,7 @@ impl Daemon {
 /// How sessions start the MCP server: this very binary (`agonso mcp`), so it
 /// always matches the daemon's version.
 fn mcp_server_for(config: &Config, exe: &std::path::Path) -> Option<crate::agents::McpServer> {
-    if !config.session_mcp || exe.as_os_str().is_empty() || cfg!(target_os = "ios") {
+    if !config.session_mcp || exe.as_os_str().is_empty() || cfg!(any(target_os = "ios", target_os = "tvos")) {
         return None;
     }
     let env = std::env::var("AGONSO_HOME")

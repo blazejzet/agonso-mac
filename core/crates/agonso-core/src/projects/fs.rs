@@ -459,7 +459,7 @@ impl Place {
         }
         // By name where the system can do that without following a link
         // (a file without read permission can't be opened to change it).
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         {
             Ok(rustix::fs::chmodat(
                 &self.dir,
@@ -468,7 +468,7 @@ impl Place {
                 AtFlags::SYMLINK_NOFOLLOW,
             )?)
         }
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
         {
             Ok(fchmod(self.open(OFlags::RDONLY, Mode::empty())?, mode)?)
         }

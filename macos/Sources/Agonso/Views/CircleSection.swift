@@ -147,7 +147,7 @@ private struct MemberRow: View {
 
     var body: some View {
         HStack(alignment: .center, spacing: DS.Space.m) {
-            Image(systemName: member.platform == "ios" ? "iphone" : "laptopcomputer")
+            Image(systemName: PlatformName.symbol(member.platform))
                 .foregroundStyle(member.online ? Color.primary : Color.secondary)
                 .frame(width: DS.Size.icon)
                 .accessibilityHidden(true)
@@ -230,7 +230,7 @@ private struct MemberRow: View {
         } else {
             parts.append("last seen \(TimeFormat.relative(member.lastSeen))")
         }
-        if let platform = member.platform { parts.append(platform == "ios" ? "iOS" : platform == "macos" ? "macOS" : platform) }
+        if let platform = member.platform { parts.append(PlatformName.text(platform)) }
         if let version = member.version { parts.append("v\(version)") }
         return parts.joined(separator: " · ")
     }

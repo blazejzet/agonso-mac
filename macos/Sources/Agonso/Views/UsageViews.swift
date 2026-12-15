@@ -136,7 +136,7 @@ private struct MachineUsageRow: View {
         let bytes = machine.relayTx ?? 0
         VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: DS.Space.s) {
-                Image(systemName: machine.platform == "ios" ? "iphone" : "laptopcomputer")
+                Image(systemName: PlatformName.symbol(machine.platform))
                     .foregroundStyle(.secondary)
                     .frame(width: DS.Size.icon)
                 Text(machine.name ?? String((machine.machine ?? "?").prefix(10))).font(.dsBody).lineLimit(1)

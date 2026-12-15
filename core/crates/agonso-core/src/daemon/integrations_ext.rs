@@ -76,7 +76,7 @@ fn connect_vscode_extension() -> Result<bool> {
     else {
         return Ok(false);
     };
-    if !extension.detected(&home) || cfg!(target_os = "ios") {
+    if !extension.detected(&home) || cfg!(any(target_os = "ios", target_os = "tvos")) {
         return Ok(false);
     }
     let changed = integrations::connect(extension.as_ref(), &home, &server, false)?;
@@ -102,7 +102,7 @@ impl Daemon {
         let (Some(home), Some(server)) = (home(), integration_server()) else {
             return;
         };
-        if !config.integrate_agents || cfg!(target_os = "ios") {
+        if !config.integrate_agents || cfg!(any(target_os = "ios", target_os = "tvos")) {
             return;
         }
         for integration in integrations::all() {
