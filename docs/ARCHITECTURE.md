@@ -29,6 +29,8 @@ are thin clients of the daemon's local control API.
 | `config` | Home dir layout (`~/Library/Application Support/Agonso`, `AGONSO_HOME`), `config.json`, `control.json` | — |
 | `identity` | One ed25519 key per machine = iroh endpoint id; domain-separated signatures | — |
 | `circle` | Signed, hash-chained membership log; only the controller can append | `Op` variants |
+| `isolation` | The controller's signed list of isolated machines; which requests pass to and from them | — |
+| `board` | A machine's board of notes (tasks, questions, threads, answers), its text-free summary | — |
 | `pairing` | Code format, SPAKE2 + ChaCha20-Poly1305 channel, rendezvous client, host/guest flows | — |
 | `net` | iroh endpoint, connection cache, peer wire protocol (`Request`/`Response`, framing) | new `Request` kinds |
 | `services` | Exposed services registry, tunnels, local forwards, by-name HTTP proxy, Docker discovery | `ServiceProvider` |
@@ -83,9 +85,42 @@ response: JSON `Response`. Some requests then continue as raw bytes (`Tcp`,
 | `Fs {project, op}` | One file operation on a shared project (raw bytes follow writes and read replies) |
 | `HandoffStart`, `HandoffReceive` | Moving work: ask the owner to move a project; the project archive itself |
 | `Changed` | "Poll me now" (sent when a session's ports change) |
+| `BoardPost {note}`, `BoardRead {since, thread}` | Leave a note on the peer's board or answer one; read its notes |
 
 Gossip polls each member every few seconds with `Status`; when the workshop
 digest differs it pulls the manifest and the files it lacks.
+
+## Boards and isolated machines
+
+Every machine has a **board** (`board.json`): notes that other machines and
+their agents leave there, each a `task`, `question` or `thread`, and answers
+to them (`reply_to`). Text is kept as written, cleaned of control and
+invisible characters, at most 8000 characters; one machine may leave 30
+notes a minute; a board keeps 1000 notes, dropping finished threads first.
+Only the board's own machine marks a note `taken`, `done`, `closed` or
+`open` again. Status answers carry a summary without text (who wrote what
+kind of note when, its state, how many answers), which is what Agonso Hive
+shows.
+
+Agents use MCP `board_read` (with `wait`, a long poll on this machine's
+board), `board_post` and `board_mark`; the agent's name comes from the MCP
+client's `clientInfo`. People use `agonso board show|post|reply|mark`, and a
+process that answers notes runs `agonso board watch` (one JSON note per line
+as they arrive). Control API: `GET/POST /v1/board`, `POST /v1/board/mark`.
+
+The controller can **isolate** a machine (`agonso isolate <machine>`,
+`POST /v1/isolation`, confirmed on its screen, as is letting it back in). It
+stays a member, but between it and every other machine only `Status`, `Log`,
+`Changed`, `RenameSelf`, `BoardPost` and `BoardRead` pass, in both
+directions: no services, models, folders, SSH keys, workshop, settings or
+agent sessions. Its status to others, and theirs to it, leave out services,
+sessions, projects, SSH, approvals and the workshop digest. The list is not
+a circle log entry (older daemons would stop replicating the log): it is a
+separate document, `{circle_id, seq, machines}` signed by the controller,
+passed on in every status answer; a machine takes a valid one with a higher
+`seq`. Both sides enforce it, so an isolated machine that ignores the list
+still can't reach the others, and one that the others don't know about yet
+still refuses them. Daemons from before 0.6.18 don't enforce it.
 
 ## Services and names
 
@@ -422,3 +457,4 @@ Releases are published with `scripts/release.sh` + `scripts/publish-release.sh`
 | Scripts from other machines need approval | Exec bit withheld until the content hash is approved; MCP `workshop_run` refuses untrusted files |
 | The workshop carries no secrets | Secret scanner on scan, on receive, and on MCP writes |
 | Security is never paid | No feature flags on any of the above |
+| An isolated machine is reached only through notes | Controller-signed isolation list, enforced by every peer on every stream, both directions |

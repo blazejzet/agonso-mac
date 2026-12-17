@@ -15,6 +15,8 @@
 //!   throttles relayed sends over the plan's limit ([`crate::usage`]);
 //! * **control API** — see [`crate::control`].
 
+mod activity_ext;
+mod board_ext;
 mod agents_ext;
 mod approvals;
 mod automation;
@@ -172,8 +174,16 @@ pub struct Daemon {
     sleep_blocker: Mutex<Option<crate::power::SleepBlocker>>,
     /// Finds agent sessions started outside Agonso.
     external: Arc<crate::agents::external::ExternalScanner>,
+    /// This machine's last activity summary (see `activity_ext`).
+    activity: activity_ext::ActivityCache,
     /// Relay usage, the circle's plan and the over-limit throttle.
     usage: usage_ext::UsageRuntime,
+    /// Notes other machines leave here (see `board_ext`).
+    board: crate::board::Board,
+    /// Wakes readers waiting for a new note.
+    board_changed: tokio::sync::Notify,
+    /// The controller's newest list of isolated machines.
+    isolation: RwLock<Option<crate::isolation::SignedIsolation>>,
 }
 
 /// Why [`Daemon::run`] returned.
@@ -256,7 +266,10 @@ impl Daemon {
         let external = Arc::new(crate::agents::external::ExternalScanner::new(
             std::env::var_os("HOME").map(Into::into).unwrap_or_default(),
             paths.external_own(),
-        ));
+        )
+        .with_marks(paths.activity_marks()));
+        let board = crate::board::Board::load(paths.board())?;
+        let isolation = read_json::<crate::isolation::SignedIsolation>(&paths.isolation())?;
 
         Ok(Arc::new(Self {
             started_remote: automation::StartedRemote::load(&paths.home),
@@ -296,7 +309,11 @@ impl Daemon {
             ssh_info: Mutex::new(None),
             sleep_blocker: Mutex::new(None),
             external,
+            activity: Default::default(),
             usage,
+            board,
+            board_changed: tokio::sync::Notify::new(),
+            isolation: RwLock::new(isolation),
         }))
     }
 
@@ -506,6 +523,7 @@ impl Daemon {
             connection,
             latency_ms: if is_self { None } else { peer.rtt_ms },
             last_error: peer.last_error,
+            isolated: self.is_isolated(id),
         }
     }
 
@@ -975,6 +993,11 @@ impl Daemon {
             .map_err(|_| anyhow!("no request arrived"))??;
         let _ = send.set_priority(request.priority());
         self.mark_seen(peer);
+        if let Err(err) = self.check_isolation(&peer, &request) {
+            write_frame(&mut send, &Response::error(err)).await?;
+            let _ = send.finish();
+            return Ok(());
+        }
         match request {
             Request::Status => {
                 let status = self.status_for(peer).await;
@@ -1218,6 +1241,14 @@ impl Daemon {
                 self.gossip_wake.notify_waiters();
                 write_frame(&mut send, &Response::Ok).await?;
             }
+            Request::BoardPost { note } => {
+                let response = self.serve_board_post(peer, note);
+                write_frame(&mut send, &response).await?;
+            }
+            Request::BoardRead { since, thread } => {
+                let notes = self.board.list(since, thread.as_deref());
+                write_frame(&mut send, &Response::Notes { notes }).await?;
+            }
             Request::AgentAttach {
                 id,
                 cols,
@@ -1271,7 +1302,10 @@ impl Daemon {
         } else {
             Vec::new()
         };
-        PeerStatus {
+        let activity = self.activity_for(&peer).await;
+        // Between an isolated machine and the others only the board passes.
+        let fenced = self.isolation_between(&peer);
+        let mut status = PeerStatus {
             name: config.machine_name,
             version: VERSION.into(),
             platform: std::env::consts::OS.into(),
@@ -1306,7 +1340,21 @@ impl Daemon {
             projects: self.projects.visible_to(&peer),
             ssh: (cfg!(not(any(target_os = "ios", target_os = "tvos"))) && self.is_member(&peer))
                 .then(|| self.ssh_peer_info()),
+            activity,
+            isolation: self.isolation(),
+            board: Some(self.board.summary()),
+        };
+        if fenced {
+            status.services.clear();
+            status.sessions.clear();
+            status.projects.clear();
+            status.pending_approvals.clear();
+            status.ssh = None;
+            status.accepts_remote_agents = false;
+            status.accepts_approvals_from_you = false;
+            status.workshop_digest = String::new();
         }
+        status
     }
 
     /// Re-check the network and poll peers now (after a network change or
@@ -1374,6 +1422,9 @@ impl Daemon {
             .is_some_and(|p| p.online);
         let digest = status.workshop_digest.clone();
         let peer_has_workshop = status.device_kind != "mobile";
+        if let Some(isolation) = &status.isolation {
+            self.adopt_isolation(isolation);
+        }
         let remote_len = status.circle_head.0;
         // A machine may only tell us where *it* is, not where others are.
         if status.addr.id == peer {
@@ -1408,6 +1459,7 @@ impl Daemon {
         }
         if self.config().workshop_enabled
             && peer_has_workshop
+            && !self.isolation_between(&peer)
             && digest != self.workshop.digest()
             && let Err(err) = self.sync_workshop(peer).await
         {

@@ -110,6 +110,10 @@ pub fn router(daemon: Arc<Daemon>) -> Router {
         .route("/v1/credentials/{name}", delete(remove_credential))
         .route("/v1/context", get(context))
         .route("/v1/external", get(external))
+        .route("/v1/activity", get(activity))
+        .route("/v1/board", get(board_read).post(board_post))
+        .route("/v1/board/mark", post(board_mark))
+        .route("/v1/isolation", get(isolation).post(set_isolation))
         .route("/v1/external/resume", post(external_resume))
         .route("/v1/external/{machine}/{id}", get(external_transcript))
         .route("/v1/agents/{machine}/{id}/input", post(agent_input))
@@ -639,6 +643,54 @@ async fn agent_peek(
 
 async fn external(State(d): State<AppState>) -> Json<ExternalView> {
     Json(d.external_view().await)
+}
+
+async fn activity(State(d): State<AppState>) -> Json<crate::control::types::ActivityView> {
+    Json(d.activity_view().await)
+}
+
+#[derive(Deserialize)]
+struct BoardQuery {
+    /// Whose board (default: this machine's).
+    machine: Option<String>,
+    #[serde(default)]
+    since: u64,
+    thread: Option<String>,
+    /// Seconds to wait for a new note on this machine's board.
+    wait: Option<u64>,
+}
+
+async fn board_read(State(d): State<AppState>, Query(query): Query<BoardQuery>) -> ApiResult<BoardView> {
+    let machine = query.machine.unwrap_or_else(|| "self".into());
+    Ok(Json(
+        d.board_read(&machine, query.since, query.thread, query.wait)
+            .await?,
+    ))
+}
+
+async fn board_post(
+    State(d): State<AppState>,
+    Json(body): Json<BoardPostRequest>,
+) -> ApiResult<crate::board::Note> {
+    Ok(Json(d.board_post(body).await?))
+}
+
+async fn board_mark(
+    State(d): State<AppState>,
+    Json(body): Json<BoardMarkRequest>,
+) -> ApiResult<crate::board::Note> {
+    Ok(Json(d.board_mark(&body.id, body.state)?))
+}
+
+async fn isolation(State(d): State<AppState>) -> Json<IsolationView> {
+    Json(d.isolation_view().await)
+}
+
+async fn set_isolation(
+    State(d): State<AppState>,
+    Json(body): Json<IsolationRequest>,
+) -> ApiResult<IsolationView> {
+    Ok(Json(d.set_isolated(&body.machine, body.isolated).await?))
 }
 
 #[derive(Deserialize)]

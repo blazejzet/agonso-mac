@@ -1,11 +1,15 @@
-//! Live circle context for every Claude Code session, also the ones Agonso
-//! did not start (VS Code, Xcode, a terminal): a `SessionStart` hook in
-//! `~/.claude/settings.json` that runs `agonso context --hook`, whose output
-//! Claude Code adds to the conversation (machines online, sessions elsewhere,
-//! services, models).
+//! Hooks for every Claude Code session, also the ones Agonso did not start
+//! (VS Code, Xcode, a terminal), in `~/.claude/settings.json`:
 //!
-//! Agonso's entry is recognized by its command (`… context --hook`); hooks
-//! the user wrote are never changed. A backup of the file is kept the first
+//! * `SessionStart` runs `agonso context --hook`, whose output Claude Code
+//!   adds to the conversation (machines online, sessions elsewhere,
+//!   services, models);
+//! * `Notification` runs `agonso activity --hook`, which notes only the kind
+//!   of notification (a permission prompt, a question) so the circle sees
+//!   that the session waits for the human.
+//!
+//! Agonso's entries are recognized by their commands (`… context --hook`,
+//! `… activity --hook`); hooks the user wrote are never changed. A backup of the file is kept the first
 //! time it is changed.
 
 use std::path::{Path, PathBuf};
@@ -15,25 +19,48 @@ use serde_json::{Map, Value, json};
 
 use super::{ServerCommand, backup_once, write_atomic};
 
-const EVENT: &str = "SessionStart";
-/// What marks Agonso's hook command.
-const MARK: &str = " context --hook";
-/// Seconds Claude Code waits for the hook.
-const TIMEOUT_SECS: u64 = 5;
+/// One hook Agonso adds: the event it runs on and what marks its command.
+struct Hook {
+    event: &'static str,
+    mark: &'static str,
+    /// Seconds Claude Code waits for it.
+    timeout: u64,
+}
+
+/// Live circle context at the start of a session, and the kind of every
+/// notification (a permission prompt, a question) so the circle sees that
+/// the session waits for the human (see [`crate::agents::activity`]).
+const HOOKS: &[Hook] = &[
+    Hook {
+        event: "SessionStart",
+        mark: " context --hook",
+        timeout: 5,
+    },
+    Hook {
+        event: "Notification",
+        mark: " activity --hook",
+        timeout: 3,
+    },
+];
 
 pub fn settings_path(home: &Path) -> PathBuf {
     home.join(".claude/settings.json")
 }
 
-/// The hook command for `server` (the agonso binary).
-pub fn command(server: &ServerCommand) -> String {
+/// The command of `hook` for `server` (the agonso binary).
+fn hook_command(server: &ServerCommand, hook: &Hook) -> String {
     let exe = shell_quote(&server.command);
     let env: String = server
         .env
         .iter()
         .map(|(k, v)| format!("{k}={} ", shell_quote(v)))
         .collect();
-    format!("{env}{exe}{MARK}")
+    format!("{env}{exe}{}", hook.mark)
+}
+
+/// The session-start hook command for `server`.
+pub fn command(server: &ServerCommand) -> String {
+    hook_command(server, &HOOKS[0])
 }
 
 fn shell_quote(s: &str) -> String {
@@ -46,10 +73,10 @@ fn shell_quote(s: &str) -> String {
     }
 }
 
-fn is_ours(hook: &Value) -> bool {
+fn is_ours(hook: &Value, mark: &str) -> bool {
     hook.get("command")
         .and_then(Value::as_str)
-        .is_some_and(|c| c.contains("agonso") && c.ends_with(MARK))
+        .is_some_and(|c| c.contains("agonso") && c.ends_with(mark))
 }
 
 fn load(path: &Path) -> Result<Map<String, Value>> {
@@ -73,10 +100,18 @@ fn load(path: &Path) -> Result<Map<String, Value>> {
 
 /// Remove Agonso's hooks from `root`; returns whether anything was removed.
 fn strip(root: &mut Map<String, Value>) -> bool {
+    let mut removed = false;
+    for hook in HOOKS {
+        removed |= strip_one(root, hook);
+    }
+    removed
+}
+
+fn strip_one(root: &mut Map<String, Value>, hook: &Hook) -> bool {
     let Some(Value::Array(groups)) = root
         .get_mut("hooks")
         .and_then(|h| h.as_object_mut())
-        .and_then(|h| h.get_mut(EVENT))
+        .and_then(|h| h.get_mut(hook.event))
     else {
         return false;
     };
@@ -84,7 +119,7 @@ fn strip(root: &mut Map<String, Value>) -> bool {
     for group in groups.iter_mut() {
         if let Some(Value::Array(hooks)) = group.get_mut("hooks") {
             let before = hooks.len();
-            hooks.retain(|h| !is_ours(h));
+            hooks.retain(|h| !is_ours(h, hook.mark));
             removed |= hooks.len() != before;
         }
     }
@@ -96,7 +131,7 @@ fn strip(root: &mut Map<String, Value>) -> bool {
     if groups.is_empty()
         && let Some(hooks) = root.get_mut("hooks").and_then(|h| h.as_object_mut())
     {
-        hooks.remove(EVENT);
+        hooks.remove(hook.event);
         if hooks.is_empty() {
             root.remove("hooks");
         }
@@ -104,29 +139,32 @@ fn strip(root: &mut Map<String, Value>) -> bool {
     removed
 }
 
-/// Whether Agonso's hook with exactly `command` is in place.
+/// Whether all of Agonso's hooks are in place with exactly their commands.
 pub fn installed(home: &Path, server: &ServerCommand) -> bool {
-    let wanted = command(server);
     load(&settings_path(home)).is_ok_and(|root| {
-        root.get("hooks")
-            .and_then(|h| h.get(EVENT))
-            .and_then(Value::as_array)
-            .is_some_and(|groups| {
-                groups.iter().any(|g| {
-                    g.get("hooks")
-                        .and_then(Value::as_array)
-                        .is_some_and(|hooks| {
-                            hooks.iter().any(|h| {
-                                is_ours(h)
-                                    && h.get("command").and_then(Value::as_str) == Some(&wanted)
+        HOOKS.iter().all(|hook| {
+            let wanted = hook_command(server, hook);
+            root.get("hooks")
+                .and_then(|h| h.get(hook.event))
+                .and_then(Value::as_array)
+                .is_some_and(|groups| {
+                    groups.iter().any(|g| {
+                        g.get("hooks")
+                            .and_then(Value::as_array)
+                            .is_some_and(|hooks| {
+                                hooks.iter().any(|h| {
+                                    is_ours(h, hook.mark)
+                                        && h.get("command").and_then(Value::as_str)
+                                            == Some(&wanted)
+                                })
                             })
-                        })
+                    })
                 })
-            })
+        })
     })
 }
 
-/// Add (or update) Agonso's hook. Returns whether the file changed.
+/// Add (or update) Agonso's hooks. Returns whether the file changed.
 pub fn upsert(home: &Path, server: &ServerCommand) -> Result<bool> {
     if installed(home, server) {
         return Ok(false);
@@ -140,24 +178,26 @@ pub fn upsert(home: &Path, server: &ServerCommand) -> Result<bool> {
     let Value::Object(hooks) = hooks else {
         bail!("\"hooks\" in {} is not an object", path.display());
     };
-    let groups = hooks
-        .entry(EVENT)
-        .or_insert_with(|| Value::Array(Vec::new()));
-    let Value::Array(groups) = groups else {
-        bail!("\"hooks.{EVENT}\" in {} is not a list", path.display());
-    };
-    groups.push(json!({
-        "hooks": [{
-            "type": "command",
-            "command": command(server),
-            "timeout": TIMEOUT_SECS,
-        }]
-    }));
+    for hook in HOOKS {
+        let groups = hooks
+            .entry(hook.event)
+            .or_insert_with(|| Value::Array(Vec::new()));
+        let Value::Array(groups) = groups else {
+            bail!("\"hooks.{}\" in {} is not a list", hook.event, path.display());
+        };
+        groups.push(json!({
+            "hooks": [{
+                "type": "command",
+                "command": hook_command(server, hook),
+                "timeout": hook.timeout,
+            }]
+        }));
+    }
     save(&path, root)?;
     Ok(true)
 }
 
-/// Remove Agonso's hook. Returns whether the file changed.
+/// Remove Agonso's hooks. Returns whether the file changed.
 pub fn remove(home: &Path) -> Result<bool> {
     let path = settings_path(home);
     if !path.exists() {
@@ -214,10 +254,13 @@ mod tests {
         assert!(upsert(home.path(), &moved).unwrap());
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(text.matches("context --hook").count(), 1);
+        assert_eq!(text.matches("activity --hook").count(), 1);
+        assert!(text.contains("\"Notification\""));
         assert!(text.contains("echo mine") && text.contains("\"model\""));
         assert!(remove(home.path()).unwrap());
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(!text.contains("context --hook") && text.contains("echo mine"));
+        assert!(!text.contains("activity --hook") && !text.contains("Notification"));
         assert!(!remove(home.path()).unwrap());
     }
 

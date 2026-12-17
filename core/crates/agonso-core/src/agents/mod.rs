@@ -13,6 +13,7 @@
 //! Sessions are PTYs owned by the daemon ([`SessionManager`]); any number of
 //! viewers, local or remote, can attach ([`attach`]) and see the scrollback.
 
+pub mod activity;
 mod adapter;
 pub mod attach;
 pub mod attention;

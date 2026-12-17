@@ -36,6 +36,7 @@ pub const INSTRUCTIONS: &str = "Agonso links the user's Macs into a circle, peer
 - Shell on another machine: `ssh <machine slug>.agonso` (also scp, rsync, git) works without a password for machines that share SSH (keys are exchanged by Agonso); `agonso ssh` lists them.\n\
 - AI models of every machine are available through the OpenAI-compatible gateway (`models_list`).\n\
 - The workshop is a shared folder of reusable scripts and notes synced to every machine: check `workshop_list` before writing a new helper, and save reusable tools there. Never store secrets in it. Every version is kept on every machine: version N of `tools/x.sh` is `.versions/tools/x@vN.sh` in the workshop, so pin a version when you depend on its behavior.\n\
+- Boards: every machine has a board of notes (tasks, questions, threads). `board_read` reads one, `board_post` leaves a note or answers one (reply_to), `board_mark` marks a note on this machine's board taken or done. An isolated machine can be reached only this way, and from an isolated machine only boards are reachable.\n\
 - Tell the user when you share something, and with whom.";
 const MAX_OUTPUT: usize = 64 * 1024;
 
@@ -43,6 +44,8 @@ const MAX_OUTPUT: usize = 64 * 1024;
 pub async fn serve_stdio(client: ControlClient) -> Result<()> {
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let mut stdout = tokio::io::stdout();
+    // The agent on the other side, from `initialize` (signs board notes).
+    let mut agent: Option<String> = None;
     while let Some(line) = lines.next_line().await? {
         if line.trim().is_empty() {
             continue;
@@ -63,6 +66,10 @@ pub async fn serve_stdio(client: ControlClient) -> Result<()> {
         let params = message.get("params").cloned().unwrap_or(Value::Null);
         let response = match method {
             "initialize" => {
+                agent = params
+                    .pointer("/clientInfo/name")
+                    .and_then(|v| v.as_str())
+                    .and_then(agent_token);
                 let version = params
                     .get("protocolVersion")
                     .and_then(|v| v.as_str())
@@ -82,7 +89,7 @@ pub async fn serve_stdio(client: ControlClient) -> Result<()> {
             "tools/call" => {
                 let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
-                let result = match call_tool(&client, name, &args).await {
+                let result = match call_tool(&client, name, &args, agent.as_deref()).await {
                     Ok(text) => json!({ "content": [{ "type": "text", "text": text }] }),
                     Err(err) => {
                         json!({ "content": [{ "type": "text", "text": format!("{err:#}") }], "isError": true })
@@ -265,6 +272,45 @@ fn tool_definitions() -> Value {
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
+            "name": "board_read",
+            "description": "Read the notes on a machine's board (tasks, questions, threads and their answers). With wait, on this machine's board, waits up to that many seconds for a new note.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "machine": { "type": "string", "description": "Whose board (name or slug); default: this machine's" },
+                    "thread": { "type": "string", "description": "Only this note and its answers" },
+                    "since": { "type": "integer", "description": "Only notes changed at or after this time (the 'at' of an earlier read)" },
+                    "wait": { "type": "integer", "description": "Seconds to wait for a new note (this machine's board, at most 120)" }
+                }
+            }
+        },
+        {
+            "name": "board_post",
+            "description": "Leave a note on a machine's board: a task for it, a question, or a thread; or answer a note there (reply_to). The only way to reach an isolated machine.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "machine": { "type": "string", "description": "Whose board (name or slug); default: this machine's" },
+                    "kind": { "type": "string", "enum": ["task", "question", "thread"], "description": "Ignored for an answer" },
+                    "text": { "type": "string", "description": "The note (at most 8000 characters)" },
+                    "reply_to": { "type": "string", "description": "Id of the note this answers" }
+                },
+                "required": ["text"]
+            }
+        },
+        {
+            "name": "board_mark",
+            "description": "Mark a task, question or thread on this machine's board as taken (you work on it), done, closed (dropped) or open again.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "state": { "type": "string", "enum": ["open", "taken", "done", "closed"] }
+                },
+                "required": ["id", "state"]
+            }
+        },
+        {
             "name": "models_list",
             "description": "List AI models available through the circle's OpenAI-compatible gateway on this machine, and the gateway URL.",
             "inputSchema": { "type": "object", "properties": {} }
@@ -272,7 +318,39 @@ fn tool_definitions() -> Value {
     ])
 }
 
-async fn call_tool(client: &ControlClient, name: &str, args: &Value) -> Result<String> {
+/// The agent kind Agonso uses (`claude-code`, `codex`, …) for an MCP
+/// client's name.
+fn agent_token(client: &str) -> Option<String> {
+    let lower = client.to_ascii_lowercase();
+    let known = [
+        ("claude", "claude-code"),
+        ("codex", "codex"),
+        ("antigravity", "antigravity"),
+        ("gemini", "gemini"),
+        ("opencode", "opencode"),
+        ("cursor", "cursor"),
+        ("stewart", "stewart"),
+    ];
+    if let Some((_, token)) = known.iter().find(|(word, _)| lower.contains(word)) {
+        return Some(token.to_string());
+    }
+    let token: String = lower
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect::<String>()
+        .trim_matches('-')
+        .chars()
+        .take(40)
+        .collect();
+    crate::net::sanitize::is_token(&token).then_some(token)
+}
+
+async fn call_tool(
+    client: &ControlClient,
+    name: &str,
+    args: &Value,
+    agent: Option<&str>,
+) -> Result<String> {
     match name {
         "circle_status" => {
             let status: StatusView = client.get("/v1/status").await?;
@@ -492,6 +570,75 @@ async fn call_tool(client: &ControlClient, name: &str, args: &Value) -> Result<S
                 out.push_str("No shared or mounted projects.\n");
             }
             Ok(out)
+        }
+        "board_read" => {
+            let mut query = vec![];
+            for key in ["machine", "thread"] {
+                if let Some(v) = args.get(key).and_then(|v| v.as_str()) {
+                    query.push(format!("{key}={}", crate::control::client::urlencode(v)));
+                }
+            }
+            for key in ["since", "wait"] {
+                if let Some(v) = args.get(key).and_then(|v| v.as_u64()) {
+                    query.push(format!("{key}={v}"));
+                }
+            }
+            let view: BoardView = client
+                .get(&format!("/v1/board?{}", query.join("&")))
+                .await?;
+            let notes = crate::board::render(&view.notes, view.at, |id| {
+                view.authors.get(id).cloned().unwrap_or_else(|| id.fmt_short().to_string())
+            });
+            Ok(format!(
+                "Board of {}{} (at {}):\n{}",
+                view.machine.name,
+                if view.machine.isolated { ", isolated" } else { "" },
+                view.at,
+                if notes.is_empty() { "no notes\n".to_string() } else { notes }
+            ))
+        }
+        "board_post" => {
+            let reply_to = args.get("reply_to").and_then(|v| v.as_str()).map(str::to_string);
+            let kind = match args.get("kind").and_then(|v| v.as_str()) {
+                _ if reply_to.is_some() => crate::board::NoteKind::Reply,
+                Some("task") => crate::board::NoteKind::Task,
+                Some("question") => crate::board::NoteKind::Question,
+                Some("thread") | None => crate::board::NoteKind::Thread,
+                Some(other) => bail!("kind is task, question or thread, not '{other}'"),
+            };
+            let request = BoardPostRequest {
+                machine: args.get("machine").and_then(|v| v.as_str()).map(str::to_string),
+                kind,
+                text: string_arg(args, "text")?,
+                reply_to,
+                agent: agent.map(str::to_string),
+            };
+            let note: crate::board::Note = client.post("/v1/board", &request).await?;
+            Ok(format!(
+                "Left {} {} on {}'s board.",
+                if note.reply_to.is_some() { "answer" } else { "note" },
+                note.id,
+                request.machine.as_deref().unwrap_or("this machine")
+            ))
+        }
+        "board_mark" => {
+            let state = match string_arg(args, "state")?.as_str() {
+                "open" => crate::board::NoteState::Open,
+                "taken" => crate::board::NoteState::Taken,
+                "done" => crate::board::NoteState::Done,
+                "closed" => crate::board::NoteState::Closed,
+                other => bail!("state is open, taken, done or closed, not '{other}'"),
+            };
+            let note: crate::board::Note = client
+                .post(
+                    "/v1/board/mark",
+                    &BoardMarkRequest {
+                        id: string_arg(args, "id")?,
+                        state,
+                    },
+                )
+                .await?;
+            Ok(format!("Note {} is now {:?}.", note.id, note.state).to_lowercase())
         }
         "workshop_list" => {
             let view: WorkshopView = client.get("/v1/workshop").await?;

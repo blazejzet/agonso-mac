@@ -33,6 +33,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::activity::{Doing, Marks, TailFacts};
 use crate::util::now_secs;
 
 /// Conversations touched within this many seconds are listed.
@@ -95,6 +96,26 @@ pub struct ExternalSession {
     pub last_message: Option<String>,
     #[serde(default)]
     pub pid: Option<u32>,
+    /// The kind of work of its current turn (see [`super::activity`]).
+    #[serde(default)]
+    pub doing: Option<Doing>,
+    /// Helper agents (subagents) running.
+    #[serde(default)]
+    pub helpers: u32,
+    /// Tool calls and file changes in its recent turns.
+    #[serde(default)]
+    pub steps: u32,
+    #[serde(default)]
+    pub edits: u32,
+    /// When the current kind of work began.
+    #[serde(default)]
+    pub since: Option<u64>,
+    /// It waits for the human: a permission prompt, a question or a plan.
+    #[serde(default)]
+    pub waiting: bool,
+    /// Its last turn ended with an error.
+    #[serde(default)]
+    pub failed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,6 +173,8 @@ struct Summary {
     /// The last turn has not finished (Codex).
     turn_open: bool,
     has_user: bool,
+    /// What the end of the file says about the work going on.
+    facts: TailFacts,
 }
 
 /// Processes on this Mac: pid → (parent pid, executable).
@@ -163,6 +186,19 @@ pub struct ExternalScanner {
     own_file: PathBuf,
     own: Mutex<Vec<String>>,
     cache: Mutex<HashMap<PathBuf, (u64, u64, Summary)>>,
+    /// Marks left by Claude Code's `Notification` hook.
+    marks: Option<Marks>,
+}
+
+/// One of Agonso's own Claude Code sessions, as its conversation file shows it.
+#[derive(Debug, Clone)]
+pub struct OwnClaude {
+    pub pid: u32,
+    pub cwd: String,
+    /// Process start (unix seconds).
+    pub started_at: Option<u64>,
+    pub facts: TailFacts,
+    pub waiting: bool,
 }
 
 impl ExternalScanner {
@@ -176,7 +212,56 @@ impl ExternalScanner {
             own_file,
             own: Mutex::new(own),
             cache: Mutex::new(HashMap::new()),
+            marks: None,
         }
+    }
+
+    /// Also read the marks Claude Code's hook leaves in `dir`.
+    pub fn with_marks(mut self, dir: PathBuf) -> Self {
+        self.marks = Some(Marks::new(dir));
+        self
+    }
+
+    fn read_marks(&self) -> HashMap<String, super::activity::Mark> {
+        self.marks.as_ref().map(Marks::read).unwrap_or_default()
+    }
+
+    /// What Agonso's own Claude Code sessions are doing, from their
+    /// conversation files (their terminal shows only the screen).
+    pub fn own_claude(&self) -> Vec<OwnClaude> {
+        let table = process_table();
+        let daemon = std::process::id();
+        let marks = self.read_marks();
+        let mut found = Vec::new();
+        for home in self.claude_homes() {
+            for process in live_claude(&home.dir, &table) {
+                if !descends_from(process.pid, daemon, &table) {
+                    continue;
+                }
+                let Some(id) = process.session_id.as_deref() else {
+                    continue;
+                };
+                let Some(path) = claude_conversation(&home.dir, process.cwd.as_deref(), id) else {
+                    continue;
+                };
+                let Some(summary) = self.summary(&path, CLAUDE) else {
+                    continue;
+                };
+                let facts = summary.facts;
+                let waiting = facts.asks
+                    || marks
+                        .get(id)
+                        .is_some_and(|m| m.waiting(facts.last_answer_at));
+                found.push(OwnClaude {
+                    pid: process.pid,
+                    cwd: process.cwd.clone().unwrap_or(summary.cwd.clone()),
+                    started_at: process.started_at.map(|t| t / 1000),
+                    facts,
+                    waiting,
+                });
+            }
+        }
+        found
     }
 
     /// Remember conversations of Agonso's own sessions. `codex` lists the
@@ -228,6 +313,7 @@ impl ExternalScanner {
         let now = now_secs();
         let mut found: HashMap<String, ExternalSession> = HashMap::new();
         let mut own_now = Vec::new();
+        let marks = self.read_marks();
 
         for home in self.claude_homes() {
             let live: HashMap<String, ClaudeProcess> = live_claude(&home.dir, &table)
@@ -276,6 +362,14 @@ impl ExternalScanner {
                     .and_then(|p| p.cwd.clone())
                     .filter(|c| !c.is_empty())
                     .unwrap_or(summary.cwd.clone());
+                let facts = summary.facts;
+                let live = process.is_some();
+                let busy = state == ExternalState::Working;
+                let waiting = live
+                    && (facts.asks
+                        || marks
+                            .get(&summary.id)
+                            .is_some_and(|m| m.waiting(facts.last_answer_at)));
                 let session = ExternalSession {
                     id: summary.id.clone(),
                     agent: CLAUDE.into(),
@@ -292,6 +386,17 @@ impl ExternalScanner {
                     updated_at: updated,
                     last_message: summary.last_message.clone(),
                     pid: process.map(|p| p.pid),
+                    doing: Some(if busy || waiting {
+                        facts.doing
+                    } else {
+                        Doing::Idle
+                    }),
+                    helpers: if busy { facts.helpers } else { 0 },
+                    steps: facts.steps,
+                    edits: facts.edits,
+                    since: facts.since,
+                    waiting,
+                    failed: facts.failed,
                 };
                 found.insert(format!("{CLAUDE}:{}", session.id), session);
             }
@@ -318,6 +423,7 @@ impl ExternalScanner {
                 ExternalState::Closed
             };
             let (source, source_name) = codex_source(&summary.entrypoint);
+            let facts = summary.facts;
             let session = ExternalSession {
                 id: summary.id.clone(),
                 agent: CODEX.into(),
@@ -332,6 +438,17 @@ impl ExternalScanner {
                 updated_at: updated,
                 last_message: summary.last_message.clone(),
                 pid: None,
+                doing: Some(if state == ExternalState::Working {
+                    facts.doing
+                } else {
+                    Doing::Idle
+                }),
+                helpers: 0,
+                steps: facts.steps,
+                edits: facts.edits,
+                since: facts.since,
+                waiting: false,
+                failed: facts.failed,
             };
             found.insert(format!("{CODEX}:{}", session.id), session);
         }
@@ -709,6 +826,7 @@ fn summarize_claude(path: &Path) -> Option<Summary> {
             .iter()
             .filter_map(|l| serde_json::from_str::<Value>(l).ok())
             .any(|v| claude_message(&v).iter().any(|m| m.role == "user"));
+    summary.facts = TailFacts::from_claude(&tail);
     Some(summary)
 }
 
@@ -853,6 +971,7 @@ fn summarize_codex(path: &Path) -> Option<Summary> {
             .iter()
             .filter_map(|l| serde_json::from_str::<Value>(l).ok())
             .any(|v| codex_message(&v).is_some_and(|m| m.role == "user"));
+    summary.facts = TailFacts::from_codex(&tail);
     Some(summary)
 }
 
@@ -1031,7 +1150,7 @@ fn shorten(text: &str, max: usize) -> String {
 }
 
 /// `2026-11-24T20:04:13.592Z` (or with an offset) → unix seconds.
-fn parse_time(s: &str) -> Option<u64> {
+pub(crate) fn parse_time(s: &str) -> Option<u64> {
     let (date, rest) = s.split_once('T')?;
     let mut d = date.split('-').map(|x| x.parse::<i64>());
     let (y, m, day) = (d.next()?.ok()?, d.next()?.ok()?, d.next()?.ok()?);
@@ -1204,8 +1323,17 @@ mod live_check {
         println!("scan {first:?}, cached {:?}", t.elapsed());
         for x in &list {
             println!(
-                "{:?} {} {} [{}] {} | {} | {:?}",
-                x.state, x.agent, x.source_name, x.cwd, x.title, x.id, x.pid
+                "{:?} {} {} [{}] {:?} helpers={} steps={} edits={} waiting={} | {:?}",
+                x.state,
+                x.agent,
+                x.source_name,
+                x.cwd,
+                x.doing,
+                x.helpers,
+                x.steps,
+                x.edits,
+                x.waiting,
+                x.pid
             );
         }
         if let Some(x) = list.first() {

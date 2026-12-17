@@ -33,6 +33,7 @@
 //! [`models::ModelProvider`], [`models::gateway::ModelDirectory`].
 
 pub mod agents;
+pub mod board;
 pub mod circle;
 pub mod config;
 pub mod control;
@@ -41,6 +42,7 @@ pub mod daemon;
 pub mod edition;
 pub mod identity;
 pub mod integrations;
+pub mod isolation;
 pub mod launcher;
 pub mod mcp;
 pub mod models;

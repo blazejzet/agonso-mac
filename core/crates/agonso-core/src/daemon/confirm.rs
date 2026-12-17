@@ -186,6 +186,11 @@ fn loosened_between(before: &crate::config::Config, after: &crate::config::Confi
             after.share_external_with_circle,
             "Every machine of the circle may read agent sessions started outside Agonso.",
         ),
+        (
+            before.share_activity_with_circle,
+            after.share_activity_with_circle,
+            "Every machine of the circle sees what this Mac's agents are doing (no text).",
+        ),
     ] {
         if is && !was {
             changes.push(format!("• {what}"));

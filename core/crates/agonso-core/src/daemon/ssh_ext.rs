@@ -102,6 +102,8 @@ impl Daemon {
             .iter()
             .filter(|(id, _)| **id != me)
             .filter(|(id, _)| service.as_ref().is_some_and(|s| s.visibility.allows(id)))
+            // Isolated machines get no way in but the board.
+            .filter(|(id, _)| !self.isolation_between(id))
             .filter_map(|(id, peer)| {
                 Some(AuthorizedKey {
                     machine: *id,
@@ -149,12 +151,12 @@ impl Daemon {
         let members = self.member_ids();
         let mut cache: PeerCache = old
             .iter()
-            .filter(|(id, _)| members.contains(id))
+            .filter(|(id, _)| members.contains(id) && !self.isolation_between(id))
             .map(|(id, p)| (*id, p.clone()))
             .collect();
         for (id, view) in self.peers.read().unwrap().iter() {
             let Some(status) = &view.status else { continue };
-            if !members.contains(id) {
+            if !members.contains(id) || self.isolation_between(id) {
                 continue;
             }
             let Some(info) = &status.ssh else { continue };

@@ -147,6 +147,33 @@ impl PeerStatus {
         self.projects.truncate(MAX_ITEMS);
         self.projects.retain_mut(sanitize_project);
         self.ssh = self.ssh.take().and_then(sanitize_ssh);
+        if let Some(activity) = &mut self.activity {
+            sanitize_activity(activity);
+        }
+        if let Some(board) = &mut self.board {
+            crate::board::sanitize_summary(board);
+        }
+    }
+}
+
+/// Keep only well-formed, short entries of another machine's activity.
+pub fn sanitize_activity(activity: &mut crate::agents::activity::MachineActivity) {
+    activity
+        .sessions
+        .truncate(crate::agents::activity::MAX_SESSIONS);
+    activity.sessions.retain_mut(|s| {
+        if s.id.len() > 128 || !s.id.chars().all(|c| c.is_ascii_graphic()) || !is_token(&s.agent)
+        {
+            return false;
+        }
+        s.origin = clean_line(&s.origin, 32);
+        s.project = clean_name(&s.project);
+        s.helpers = s.helpers.min(64);
+        true
+    });
+    activity.links.truncate(MAX_ITEMS);
+    for link in &mut activity.links {
+        link.connection = clean_line(&link.connection, 16);
     }
 }
 

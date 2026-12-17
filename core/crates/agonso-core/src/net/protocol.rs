@@ -111,6 +111,16 @@ pub enum Request {
         cols: u16,
         rows: u16,
     },
+    /// Leave a note on your board, or answer one (`reply_to`). →
+    /// [`Response::Note`] (see [`crate::board`])
+    BoardPost { note: crate::board::NewNote },
+    /// Notes on your board changed at or after `since` (unix seconds); with
+    /// `thread`, only that note and its answers. → [`Response::Notes`]
+    BoardRead {
+        since: u64,
+        #[serde(default)]
+        thread: Option<String>,
+    },
 }
 
 impl Request {
@@ -152,6 +162,10 @@ pub enum Response {
     },
     Transcript(Box<crate::agents::external::ExternalTranscript>),
     Peek(crate::control::types::SessionPeek),
+    // Named fields: a note has a `kind` of its own, which would clash with
+    // this enum's tag.
+    Note { note: Box<crate::board::Note> },
+    Notes { notes: Vec<crate::board::Note> },
 }
 
 /// Where a machine's VS Code web server is (see `daemon::vscode`).
@@ -227,6 +241,18 @@ pub struct PeerStatus {
     /// SSH user, client key and host keys (see [`crate::ssh`]).
     #[serde(default)]
     pub ssh: Option<crate::ssh::SshPeerInfo>,
+    /// What the peer's agent sessions are doing, without text (see
+    /// [`crate::agents::activity`]); none from older versions or when the
+    /// peer doesn't share it.
+    #[serde(default)]
+    pub activity: Option<crate::agents::activity::MachineActivity>,
+    /// The controller's newest list of isolated machines (see
+    /// [`crate::isolation`]); every machine passes it on.
+    #[serde(default)]
+    pub isolation: Option<crate::isolation::SignedIsolation>,
+    /// The peer's board, without text (see [`crate::board`]).
+    #[serde(default)]
+    pub board: Option<crate::board::BoardSummary>,
 }
 
 fn default_kind() -> String {
@@ -308,9 +334,47 @@ mod tests {
             device_kind: "desktop".into(),
             projects: vec![],
             ssh: None,
+            activity: None,
+            isolation: None,
+            board: None,
         };
         let json = serde_json::to_vec(&Response::Status(Box::new(status))).unwrap();
         let back: Response = serde_json::from_slice(&json).unwrap();
         assert!(matches!(back, Response::Status(s) if s.device_kind == "desktop"));
+    }
+
+    /// A note has a `kind` of its own: it must survive both enums' tags.
+    #[test]
+    fn board_messages_roundtrip() {
+        use crate::board::{NewNote, Note, NoteKind, NoteState};
+        let request = Request::BoardPost {
+            note: NewNote {
+                kind: NoteKind::Question,
+                text: "why?".into(),
+                reply_to: None,
+                agent: None,
+            },
+        };
+        let back: Request = serde_json::from_slice(&serde_json::to_vec(&request).unwrap()).unwrap();
+        assert!(matches!(back, Request::BoardPost { note } if note.kind == NoteKind::Question));
+
+        let note = Note {
+            id: "abc".into(),
+            kind: NoteKind::Task,
+            author: iroh::SecretKey::generate().public(),
+            agent: None,
+            reply_to: None,
+            text: "do it".into(),
+            state: NoteState::Taken,
+            replies: 0,
+            created_at: 1,
+            updated_at: 2,
+        };
+        let response = Response::Notes { notes: vec![note.clone()] };
+        let back: Response = serde_json::from_slice(&serde_json::to_vec(&response).unwrap()).unwrap();
+        assert!(matches!(back, Response::Notes { notes } if notes == vec![note.clone()]));
+        let response = Response::Note { note: Box::new(note) };
+        let back: Response = serde_json::from_slice(&serde_json::to_vec(&response).unwrap()).unwrap();
+        assert!(matches!(back, Response::Note { note } if note.kind == NoteKind::Task));
     }
 }

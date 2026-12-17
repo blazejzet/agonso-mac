@@ -156,6 +156,33 @@ enum Command {
         #[arg(long)]
         hook: bool,
     },
+    /// What every agent session of the circle is doing: agent, project
+    /// folder, state and kind of work (no text). Claude Code runs
+    /// `agonso activity --hook` on every notification (a hook Agonso adds),
+    /// which notes permission prompts and questions so the circle sees the
+    /// session waits for you.
+    Activity {
+        /// Note a Claude Code hook event read from stdin; print nothing and
+        /// always succeed.
+        #[arg(long)]
+        hook: bool,
+    },
+    /// Boards: every machine has one, with notes (tasks, questions,
+    /// threads) that other machines and their agents leave there. The only
+    /// way to reach an isolated machine.
+    Board {
+        #[command(subcommand)]
+        command: Option<BoardCommand>,
+    },
+    /// Machines reached only through their board (controller only):
+    /// `agonso isolate studio`, `agonso isolate studio --off`, or no
+    /// machine to list them.
+    Isolate {
+        machine: Option<String>,
+        /// Let the machine back into the circle.
+        #[arg(long)]
+        off: bool,
+    },
     /// API keys and tokens for agents in containers, kept in this Mac's
     /// Keychain: `agonso credentials set CLAUDE_CODE_OAUTH_TOKEN` (value from
     /// `claude setup-token`), then `agonso agent start claude-code --runtime container`.
@@ -313,6 +340,45 @@ enum CredentialsCommand {
     },
     /// Remove a credential from the Keychain and from the list.
     Remove { name: String },
+}
+
+#[derive(Subcommand)]
+enum BoardCommand {
+    /// Notes on a board (default: this machine's).
+    Show {
+        machine: Option<String>,
+        /// Only this note and its answers.
+        #[arg(long)]
+        thread: Option<String>,
+    },
+    /// Leave a note: `agonso board post studio --task "build the docs"`.
+    Post {
+        /// Whose board.
+        machine: String,
+        text: String,
+        #[arg(long, conflicts_with_all = ["question", "thread"])]
+        task: bool,
+        #[arg(long, conflicts_with = "thread")]
+        question: bool,
+        /// A conversation (the default).
+        #[arg(long)]
+        thread: bool,
+    },
+    /// Answer a note: `agonso board reply studio 1a2b3c4d5e6f "done, see PR"`.
+    Reply {
+        machine: String,
+        id: String,
+        text: String,
+    },
+    /// Mark a note on this machine's board: open, taken, done or closed.
+    Mark {
+        id: String,
+        #[arg(value_parser = ["open", "taken", "done", "closed"])]
+        state: String,
+    },
+    /// Print notes as they arrive on this machine's board, one JSON object a
+    /// line, for a process that answers them. Runs until stopped.
+    Watch,
 }
 
 #[derive(Subcommand)]
@@ -576,6 +642,18 @@ async fn run(cli: Cli) -> Result<()> {
         return Ok(());
     }
 
+    if let Command::Activity { hook: true } = &cli.command {
+        // Never slow down or break the agent: no daemon needed, errors ignored.
+        use std::io::Read;
+        let mut input = Vec::new();
+        let _ = std::io::stdin().take(256 * 1024).read_to_end(&mut input);
+        if let Ok(value) = serde_json::from_slice::<Value>(&input) {
+            let marks = agonso_core::agents::activity::Marks::new(paths.activity_marks());
+            let _ = agonso_core::agents::activity::record_hook(&marks, &value);
+        }
+        return Ok(());
+    }
+
     if let Command::Context { hook: true } = &cli.command {
         // Never slow down or break an agent's start: no daemon, no context.
         let text = tokio::time::timeout(Duration::from_secs(4), async {
@@ -817,6 +895,47 @@ async fn run(cli: Cli) -> Result<()> {
                 .and_then(Value::as_str)
                 .unwrap_or_default();
             out.value(&reply, || text.trim_end().to_string())?;
+        }
+        Command::Activity { .. } => {
+            let view: ActivityView = client.get("/v1/activity").await?;
+            let reply = serde_json::to_value(&view)?;
+            out.value(&reply, || output::activity(&view))?;
+        }
+        Command::Board { command } => {
+            board(&client, &out, command.unwrap_or(BoardCommand::Show {
+                machine: None,
+                thread: None,
+            }))
+            .await?
+        }
+        Command::Isolate { machine, off } => {
+            let view: IsolationView = match machine {
+                Some(machine) => {
+                    eprintln!("Confirm on this Mac's screen…");
+                    client
+                        .post(
+                            "/v1/isolation",
+                            &IsolationRequest {
+                                machine,
+                                isolated: !off,
+                            },
+                        )
+                        .await?
+                }
+                None => client.get("/v1/isolation").await?,
+            };
+            out.value(&view, || {
+                if view.machines.is_empty() {
+                    "No machine is isolated.".to_string()
+                } else {
+                    let names: Vec<String> = view
+                        .machines
+                        .iter()
+                        .map(|m| format!("{} ({})", m.name, m.slug))
+                        .collect();
+                    format!("Isolated (reached only through their board): {}", names.join(", "))
+                }
+            })?;
         }
         Command::Agents => {
             let view: AgentsView = client.get("/v1/agents").await?;
@@ -2215,3 +2334,117 @@ fn init_logging() {
         .with_target(false)
         .init();
 }
+
+async fn board(client: &ControlClient, out: &output::Output, command: BoardCommand) -> Result<()> {
+    use agonso_core::board::{Note, NoteKind, NoteState, render};
+    let show = |view: &BoardView| {
+        let notes = render(&view.notes, view.at, |id| {
+            view.authors
+                .get(id)
+                .cloned()
+                .unwrap_or_else(|| id.fmt_short().to_string())
+        });
+        format!(
+            "Board of {}{}\n{}",
+            view.machine.name,
+            if view.machine.isolated { " (isolated)" } else { "" },
+            if notes.is_empty() { "No notes.".to_string() } else { notes.trim_end().to_string() }
+        )
+    };
+    match command {
+        BoardCommand::Show { machine, thread } => {
+            let mut path = format!(
+                "/v1/board?machine={}",
+                urlencode(machine.as_deref().unwrap_or("self"))
+            );
+            if let Some(thread) = thread {
+                path.push_str(&format!("&thread={}", urlencode(&thread)));
+            }
+            let view: BoardView = client.get(&path).await?;
+            out.value(&view, || show(&view))?;
+        }
+        BoardCommand::Post {
+            machine,
+            text,
+            task,
+            question,
+            ..
+        } => {
+            let kind = if task {
+                NoteKind::Task
+            } else if question {
+                NoteKind::Question
+            } else {
+                NoteKind::Thread
+            };
+            let note: Note = client
+                .post(
+                    "/v1/board",
+                    &BoardPostRequest {
+                        machine: Some(machine.clone()),
+                        kind,
+                        text,
+                        reply_to: None,
+                        agent: None,
+                    },
+                )
+                .await?;
+            out.value(&note, || format!("Left note {} on {machine}'s board.", note.id))?;
+        }
+        BoardCommand::Reply { machine, id, text } => {
+            let note: Note = client
+                .post(
+                    "/v1/board",
+                    &BoardPostRequest {
+                        machine: Some(machine.clone()),
+                        kind: NoteKind::Reply,
+                        text,
+                        reply_to: Some(id.clone()),
+                        agent: None,
+                    },
+                )
+                .await?;
+            out.value(&note, || format!("Answered {id} on {machine}'s board ({}).", note.id))?;
+        }
+        BoardCommand::Mark { id, state } => {
+            let state = match state.as_str() {
+                "taken" => NoteState::Taken,
+                "done" => NoteState::Done,
+                "closed" => NoteState::Closed,
+                _ => NoteState::Open,
+            };
+            let note: Note = client
+                .post("/v1/board/mark", &BoardMarkRequest { id, state })
+                .await?;
+            out.value(&note, || format!("{} is {}.", note.id, json!(note.state).as_str().unwrap_or("?")))?;
+        }
+        BoardCommand::Watch => {
+            // Start from now: only notes that arrive from here on.
+            let mut since = agonso_core::util::now_secs();
+            let mut seen = std::collections::HashSet::new();
+            loop {
+                let view: BoardView = client
+                    .get(&format!("/v1/board?since={since}&wait=60"))
+                    .await?;
+                let mut printed = false;
+                for note in &view.notes {
+                    // A note changes (answers, state): print each version once.
+                    if seen.insert((note.id.clone(), note.updated_at)) {
+                        println!("{}", serde_json::to_string(note)?);
+                        printed = true;
+                    }
+                }
+                std::io::stdout().flush()?;
+                // Times are in seconds: what changed in the second just read
+                // comes back once more, so don't ask again within it.
+                if !printed && !view.notes.is_empty() {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                seen.retain(|(_, at)| *at + 5 >= view.at);
+                since = view.at;
+            }
+        }
+    }
+    Ok(())
+}
+

@@ -707,3 +707,55 @@ fn access_line(id: &str, name: &str, access: &agonso_core::models::ServerAccess)
         _ => format!("{name}: no key{note}.{needs} agonso models register {id} asks for one"),
     }
 }
+
+/// `agonso activity`: one line per session, grouped by machine.
+pub fn activity(view: &ActivityView) -> String {
+    let mut lines = Vec::new();
+    for m in &view.machines {
+        let state = if !m.machine.online {
+            "offline"
+        } else if m.reported {
+            "online"
+        } else {
+            "online, older version (Agonso sessions only)"
+        };
+        lines.push(format!("{} ({state})", m.machine.name));
+        let Some(activity) = &m.activity else {
+            continue;
+        };
+        if activity.sessions.is_empty() {
+            lines.push("  no agent sessions".into());
+        }
+        for s in &activity.sessions {
+            let word = |v: &dyn erased::Word| v.word();
+            let mut line = format!(
+                "  {:<12} {:<10} {:<20} {:<8} {}",
+                s.agent,
+                s.origin,
+                s.project,
+                word(&s.state),
+                word(&s.doing)
+            );
+            if s.helpers > 0 {
+                line.push_str(&format!(" +{} helpers", s.helpers));
+            }
+            lines.push(line);
+        }
+    }
+    lines.join("\n")
+}
+
+mod erased {
+    /// The serde name of a unit enum value.
+    pub trait Word {
+        fn word(&self) -> String;
+    }
+    impl<T: serde::Serialize> Word for T {
+        fn word(&self) -> String {
+            serde_json::to_value(self)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_default()
+        }
+    }
+}

@@ -124,6 +124,18 @@ impl Paths {
     pub fn external_own(&self) -> PathBuf {
         self.home.join("external-own.json")
     }
+    /// Marks Claude Code's `Notification` hook leaves (`agonso activity --hook`).
+    pub fn activity_marks(&self) -> PathBuf {
+        self.home.join("activity/claude")
+    }
+    /// Notes other machines left on this one's board.
+    pub fn board(&self) -> PathBuf {
+        self.home.join("board.json")
+    }
+    /// The controller's newest list of isolated machines.
+    pub fn isolation(&self) -> PathBuf {
+        self.home.join("isolation.json")
+    }
 }
 
 /// User-editable configuration (`config.json`).
@@ -177,6 +189,10 @@ pub struct Config {
     pub share_external_with_controller: bool,
     /// The same for every machine of the circle.
     pub share_external_with_circle: bool,
+    /// Tell every machine of the circle what this Mac's agent sessions are
+    /// doing: agent, project folder name, state and kind of work, never any
+    /// text (see [`crate::agents::activity`]). Apps such as the TV show it.
+    pub share_activity_with_circle: bool,
     /// Model servers (ids) the user stopped sharing; not shared again
     /// automatically until shared by hand.
     pub models_not_shared: Vec<String>,
@@ -282,6 +298,7 @@ impl Default for Config {
             external_sessions: true,
             share_external_with_controller: true,
             share_external_with_circle: false,
+            share_activity_with_circle: true,
             models_not_shared: Vec::new(),
             ssh_client_config: true,
             ssh_port: 22,

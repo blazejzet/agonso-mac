@@ -32,6 +32,9 @@ pub struct MachineView {
     #[serde(default)]
     pub latency_ms: Option<u64>,
     pub last_error: Option<String>,
+    /// Reached only through its board (see [`crate::isolation`]).
+    #[serde(default)]
+    pub isolated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -328,6 +331,78 @@ pub struct ExternalView {
     /// Whether this Mac looks for them (`external_sessions`).
     pub enabled: bool,
     pub machines: Vec<MachineExternal>,
+}
+
+/// What every agent session of the circle is doing (`GET /v1/activity`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActivityView {
+    pub at: u64,
+    /// This machine first, then every other member.
+    pub machines: Vec<MachineActivityView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MachineActivityView {
+    pub machine: MachineView,
+    /// `desktop` or `mobile` (phones, Apple TV).
+    pub device_kind: String,
+    /// None while the machine is offline.
+    pub activity: Option<crate::agents::activity::MachineActivity>,
+    /// The machine sent its own summary (false: an older version, only its
+    /// Agonso sessions are known).
+    pub reported: bool,
+    /// Its board, without text (none from older versions).
+    #[serde(default)]
+    pub board: Option<crate::board::BoardSummary>,
+}
+
+/// Notes on one machine's board (`GET /v1/board`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BoardView {
+    pub machine: MachineView,
+    /// When they were read: pass it as `since` to get only what changes next.
+    pub at: u64,
+    /// Oldest first.
+    pub notes: Vec<crate::board::Note>,
+    /// Names of the machines that wrote them.
+    #[serde(default)]
+    pub authors: std::collections::BTreeMap<MachineId, String>,
+}
+
+/// Leave a note on a board (`POST /v1/board`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BoardPostRequest {
+    /// Whose board (default: this machine's).
+    #[serde(default)]
+    pub machine: Option<String>,
+    pub kind: crate::board::NoteKind,
+    pub text: String,
+    /// Answer this note (its kind is then `reply`).
+    #[serde(default)]
+    pub reply_to: Option<String>,
+    /// The agent writing it (`claude-code`, `codex`, …).
+    #[serde(default)]
+    pub agent: Option<String>,
+}
+
+/// Change where a note on this machine's board stands (`POST /v1/board/mark`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BoardMarkRequest {
+    pub id: String,
+    pub state: crate::board::NoteState,
+}
+
+/// Isolate a machine or let it back in (`POST /v1/isolation`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IsolationRequest {
+    pub machine: String,
+    pub isolated: bool,
+}
+
+/// The machines reached only through their board (`GET /v1/isolation`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct IsolationView {
+    pub machines: Vec<MachineView>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
