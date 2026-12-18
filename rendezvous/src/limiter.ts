@@ -8,6 +8,7 @@
  */
 
 import { DurableObject } from "cloudflare:workers";
+import { timingSafeEqualStr } from "./util";
 
 interface Window {
   start: number;
@@ -34,11 +35,27 @@ export class Limiter extends DurableObject {
 
 export interface LimiterEnv {
   LIMITER?: DurableObjectNamespace<Limiter>;
+  /** Also proves requests passed on by Agonso's mirror (see [`clientAddress`]). */
+  RELAY_ACCESS_TOKEN?: string;
 }
 
-/** The address Cloudflare saw the request come from. */
-export function clientAddress(request: Request): string {
-  return request.headers.get("cf-connecting-ip") ?? "unknown";
+/** Header with which Agonso's mirror (app.agonso.zyglarski.pl on the relay server) proves itself. */
+export const MIRROR_HEADER = "x-agonso-mirror";
+
+/**
+ * The address a request comes from: the one Cloudflare saw, or, for a request Agonso's
+ * mirror passed on (it sends the relay token in `X-Agonso-Mirror`), the one the mirror saw,
+ * which it puts first in `X-Forwarded-For`. Without the token the header is ignored, so
+ * nobody else can choose the address they are counted under.
+ */
+export async function clientAddress(request: Request, env: LimiterEnv = {}): Promise<string> {
+  const seen = request.headers.get("cf-connecting-ip") ?? "unknown";
+  const proof = request.headers.get(MIRROR_HEADER);
+  if (!proof || !env.RELAY_ACCESS_TOKEN || !(await timingSafeEqualStr(proof, env.RELAY_ACCESS_TOKEN))) {
+    return seen;
+  }
+  const first = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim();
+  return first && /^[0-9a-fA-F:.]+$/.test(first) ? first : seen;
 }
 
 /**
@@ -66,6 +83,6 @@ export async function allow(
   windowMs: number,
 ): Promise<boolean> {
   if (!env.LIMITER) return true;
-  const id = env.LIMITER.idFromName(`addr:${limitKey(clientAddress(request))}`);
+  const id = env.LIMITER.idFromName(`addr:${limitKey(await clientAddress(request, env))}`);
   return env.LIMITER.get(id).hit(bucket, limit, windowMs, Date.now());
 }
