@@ -149,6 +149,19 @@ loop marks it done if the agent answered, otherwise closes it with a short
 answer saying so. A declined note is `closed` and the agent never sees it.
 Only the loop puts a note into `asking`.
 
+### Agents starting sessions on other machines
+
+An agent may start a new session, of any agent kind, on **another** machine
+without asking the user: MCP `session_start` (machine, agent, prompt,
+optional folder) posts `/v1/agents` like `agonso agent start --on`. The
+target's own `allow_remote_agents` is still the consent, and sessions the
+new agent starts get the same MCP server. For a machine that takes agent
+work only through its board, or an isolated one, `session_start` leaves the
+prompt as a `task` note on its board instead (prefixed with the agent asked
+for) and returns the note id: the board agent sees it at once and, with
+`board_ask_first`, starts only after it was approved on a phone. Agonso Hive
+shows that question flying from the board to the phone and the yes back.
+
 ## Services and names
 
 - A service is a local TCP port the user explicitly exposed, to the whole circle

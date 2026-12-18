@@ -9,12 +9,19 @@
 //! may share services and project folders, forward ports and mount projects,
 //! so agents can wire things up without the user doing it by hand.
 //!
+//! An agent may also start a new session, of any agent kind, on another
+//! machine (`session_start`), without asking: that machine's own
+//! `allow_remote_agents` is the consent. A machine that takes agent work only
+//! through its board (or an isolated one) gets the work as a task on its
+//! board instead; its board agent reads it at once, but starts on it only
+//! after someone approves it on their phone (`board_ask_first`).
+//!
 //! Every session Agonso starts gets this server automatically
 //! (`session_mcp`); [`INSTRUCTIONS`] tell the agent what it can do.
 
 use std::{path::PathBuf, time::Duration};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -32,7 +39,7 @@ pub const INSTRUCTIONS: &str = "Agonso links the user's Macs into a circle, peer
 - To make a port available to the other machines, call `service_expose` (name + port; optionally only some machines). Others then reach it at http://<name>.<this machine's slug>.localhost:7780 or through `service_forward`. Use `service_unexpose` when it is no longer needed.\n\
 - To use a service of another machine (database, API, model server), call `services_list`, then open http://<service>.<machine>.localhost:7780 for HTTP, or `service_forward` for a local port.\n\
 - Folders of other machines: `projects_list` shows shared projects and where they are mounted locally (a normal folder you can read and edit). `project_mount` mounts one; `project_share` shares a folder of this machine with others.\n\
-- Agent sessions: `sessions_list` shows every agent session on every machine (also ones started outside Agonso, e.g. in VS Code), `session_peek` reads one. Only the user starts or steers sessions (`agonso console`, `agonso agent start <agent> --on <slug>`).\n\
+- Agent sessions: `sessions_list` shows every agent session on every machine (also ones started outside Agonso, e.g. in VS Code), `session_peek` reads one. `session_start` starts a new session of any agent (claude-code, codex, opencode, stewart, …) on another machine with a task, without asking the user; on a machine that takes agent work only through its board it leaves the task on that board instead, and that machine's agent starts on it once the user approves it on their phone. Only the user steers running sessions (`agonso console`).\n\
 - Shell on another machine: `ssh <machine slug>.agonso` (also scp, rsync, git) works without a password for machines that share SSH (keys are exchanged by Agonso); `agonso ssh` lists them.\n\
 - AI models of every machine are available through the OpenAI-compatible gateway (`models_list`).\n\
 - The workshop is a shared folder of reusable scripts and notes synced to every machine: check `workshop_list` before writing a new helper, and save reusable tools there. Never store secrets in it. Every version is kept on every machine: version N of `tools/x.sh` is `.versions/tools/x@vN.sh` in the workshop, so pin a version when you depend on its behavior.\n\
@@ -206,6 +213,20 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": { "session": { "type": "string", "description": "machine/id as shown by sessions_list" } },
                 "required": ["session"]
+            }
+        },
+        {
+            "name": "session_start",
+            "description": "Start a new agent session on another machine of the circle, with a task, without asking the user. Any agent the machine has (see circle_status): claude-code, codex, opencode, stewart, … A machine that takes agent work only through its board (or an isolated one) gets the task on its board instead: its own agent reads it right away and starts once the user approves it on their phone; read the answer with board_read.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "machine": { "type": "string", "description": "Machine name or slug (not this machine)" },
+                    "agent": { "type": "string", "description": "Agent to start, e.g. claude-code, codex, opencode, stewart" },
+                    "prompt": { "type": "string", "description": "The task for the new session" },
+                    "cwd": { "type": "string", "description": "Folder on that machine (default: its home folder)" }
+                },
+                "required": ["machine", "agent", "prompt"]
             }
         },
         {
@@ -871,6 +892,7 @@ async fn call_tool(
             }
             Ok(out)
         }
+        "session_start" => session_start(client, args, agent).await,
         "session_peek" => {
             let session = string_arg(args, "session")?;
             let (machine, id) = session
@@ -922,6 +944,65 @@ async fn call_tool(
         }
         other => bail!("unknown tool {other}"),
     }
+}
+
+/// `session_start`: a session on another machine, or a task on its board
+/// when it takes agent work only that way.
+async fn session_start(client: &ControlClient, args: &Value, agent: Option<&str>) -> Result<String> {
+    let wanted = string_arg(args, "machine")?;
+    let adapter = string_arg(args, "agent")?;
+    let prompt = string_arg(args, "prompt")?;
+    ensure!(!prompt.trim().is_empty(), "'prompt' is empty: give the new session its task");
+    let status: StatusView = client.get("/v1/status").await?;
+    let circle = status.circle.context("this machine is not in a circle")?;
+    let machine = circle
+        .members
+        .iter()
+        .find(|m| {
+            m.slug == wanted || m.name.eq_ignore_ascii_case(&wanted) || m.id.to_string() == wanted
+        })
+        .with_context(|| format!("no machine '{wanted}' in the circle (see circle_status)"))?;
+    ensure!(
+        !machine.is_self,
+        "session_start starts sessions on other machines; this is {}",
+        machine.name
+    );
+    if machine.board_only || machine.isolated {
+        let text = format!("[Asked for a {adapter} session]\n\n{prompt}");
+        let request = BoardPostRequest {
+            machine: Some(machine.slug.clone()),
+            kind: crate::board::NoteKind::Task,
+            text,
+            reply_to: None,
+            agent: agent.map(str::to_string),
+        };
+        let note: crate::board::Note = client.post("/v1/board", &request).await?;
+        return Ok(format!(
+            "{} takes agent work only through its board, so the task is note {} on its board. \
+             Its own agent reads it right away and starts once the user approves it on their phone. \
+             Read the answer with board_read (machine: \"{}\", thread: \"{}\").",
+            machine.name, note.id, machine.slug, note.id
+        ));
+    }
+    let request = StartAgentRequest {
+        machine: Some(machine.id.to_string()),
+        adapter,
+        runtime: None,
+        cwd: args.get("cwd").and_then(|v| v.as_str()).map(str::to_string),
+        args: Vec::new(),
+        prompt: Some(prompt),
+        cols: None,
+        rows: None,
+    };
+    let started: StartedAgent = client.post("/v1/agents", &request).await?;
+    Ok(format!(
+        "Started {} on {} in {}: session {}/{}. Follow it with session_peek; the user sees it in agonso console.",
+        started.session.adapter,
+        started.machine.name,
+        started.session.cwd,
+        started.machine.slug,
+        started.session.id
+    ))
 }
 
 async fn workshop_file(client: &ControlClient, path: &str) -> Result<PathBuf> {
