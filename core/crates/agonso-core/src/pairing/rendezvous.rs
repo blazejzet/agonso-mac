@@ -54,8 +54,24 @@ pub struct Mailbox {
 }
 
 impl Mailbox {
-    /// Open the mailbox for `nameplate` as `role`.
+    /// Open the mailbox for `nameplate` as `role`: at `base_url`, or at its
+    /// mirror when the main address can't be reached ([`crate::mirrors`]).
+    /// Both reach the same Worker, so host and guest may use different ones.
     pub async fn connect(
+        base_url: &str,
+        nameplate: &str,
+        role: Role,
+    ) -> Result<Self, RendezvousError> {
+        crate::mirrors::first_ok(
+            base_url.trim().trim_end_matches('/'),
+            // The Worker's own answers (in use, unknown, used) are final.
+            |e| matches!(e, RendezvousError::Other(_)),
+            |base| async move { Self::connect_at(&base, nameplate, role).await },
+        )
+        .await
+    }
+
+    async fn connect_at(
         base_url: &str,
         nameplate: &str,
         role: Role,

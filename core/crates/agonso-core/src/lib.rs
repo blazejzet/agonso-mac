@@ -45,6 +45,7 @@ pub mod integrations;
 pub mod isolation;
 pub mod launcher;
 pub mod mcp;
+pub mod mirrors;
 pub mod models;
 pub mod net;
 pub mod pairing;

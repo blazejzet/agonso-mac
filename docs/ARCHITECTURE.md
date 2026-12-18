@@ -496,6 +496,31 @@ Releases are published with `scripts/release.sh` + `scripts/publish-release.sh`
 `/download/linux-x64`, and the Linux installer `/install.sh`). Phones never
 self-update (App Store).
 
+## Mirrors of Agonso's servers
+
+Some networks block agonso.com (a firewall filtering "unrated" sites, or one
+inspecting TLS). The official edition knows a second name for each server
+(`edition::MIRRORS`): `agonso.zyglarski.pl` (website: feed, downloads,
+installer), `app.agonso.zyglarski.pl` (the Worker) and
+`relay.agonso.zyglarski.pl` (the same iroh relay). The first two are a proxy on
+the relay server (packaging/relay/README.md). Module `mirrors` gives every
+address with its twin (a mirror's twin is the main address, so a machine
+configured with the mirror still tries the main one):
+
+- update feed and downloads: the next address on any failure (a filter's block
+  page answers too; the feed's signature and the SHA-256 decide what's valid);
+- pairing mailbox, usage reports, licenses: the next address only when the
+  Worker was not reached; its answers are final. Host and guest may pair
+  through different names: both reach the same Worker;
+- relay: the endpoint's relay map lists both names, so iroh homes on the one
+  this network reaches; a peer's relay address is dialled under both names (and
+  a peer with no relay known yet gets ours). Since both names are one relay,
+  either path reaches the peer, and older daemons reach a machine homed on the
+  mirror name because iroh connects to any relay a peer names;
+- `agonso doctor` says which address answered.
+
+The public edition has no mirrors.
+
 ## Linux
 
 The daemon and CLI build for Linux (arm64 and x86_64, glibc 2.28 or newer)

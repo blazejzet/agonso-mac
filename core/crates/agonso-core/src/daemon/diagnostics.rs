@@ -28,28 +28,35 @@ impl Daemon {
                 .err()
                 .map(|e| format!("{e:#}"))
         };
-        let url = format!("{}/healthz", config.rendezvous_url.trim_end_matches('/'));
-        let rendezvous = rendezvous_problem.is_none()
-            && match reqwest::Client::builder()
-                .timeout(Duration::from_secs(5))
-                .build()
-            {
-                Ok(client) => client
-                    .get(&url)
-                    .send()
-                    .await
-                    .map(|r| r.status().is_success())
-                    .unwrap_or(false),
-                Err(_) => false,
-            };
+        // The configured address, then its mirror; the one that answered is shown.
+        let base = config.rendezvous_url.trim().trim_end_matches('/').to_string();
+        let reached = if rendezvous_problem.is_some() {
+            None
+        } else {
+            match reqwest::Client::builder().timeout(Duration::from_secs(5)).build() {
+                Ok(client) => crate::mirrors::first_ok(&base, |_| true, |base| {
+                    let client = client.clone();
+                    async move {
+                        match client.get(format!("{base}/healthz")).send().await {
+                            Ok(r) if r.status().is_success() => Ok(base),
+                            _ => Err(()),
+                        }
+                    }
+                })
+                .await
+                .ok(),
+                Err(_) => None,
+            }
+        };
         checks.push(if let Some(problem) = rendezvous_problem {
             check("Rendezvous", "warn", problem)
-        } else if rendezvous {
-            check(
-                "Rendezvous",
-                "ok",
-                format!("{} reachable", config.rendezvous_url),
-            )
+        } else if let Some(reached) = reached {
+            let how = if reached == base {
+                format!("{base} reachable")
+            } else {
+                format!("{reached} reachable ({base} is not from this network)")
+            };
+            check("Rendezvous", "ok", how)
         } else {
             check(
                 "Rendezvous",

@@ -353,13 +353,22 @@ impl Updater {
             received: 0,
             total: Some(artifact.size),
         });
-        let mut response = http_client()?
-            .get(&artifact.url)
-            .send()
-            .await
-            .with_context(|| format!("downloading {}", artifact.url))?
-            .error_for_status()
-            .with_context(|| format!("downloading {}", artifact.url))?;
+        // From the main address or its mirror; either way the file must match
+        // the signed release (SHA-256 below).
+        let http = http_client()?;
+        let mut response = crate::mirrors::first_ok(&artifact.url, |_| true, |url| {
+            let http = http.clone();
+            async move {
+                manifest::check_download_url(&url)?;
+                http.get(&url)
+                    .send()
+                    .await
+                    .with_context(|| format!("downloading {url}"))?
+                    .error_for_status()
+                    .with_context(|| format!("downloading {url}"))
+            }
+        })
+        .await?;
         let mut out = tokio::fs::File::create(file).await?;
         let mut hasher = Sha256::new();
         let mut received = 0u64;
@@ -412,17 +421,26 @@ async fn fetch_manifest(config: &Config) -> Result<ReleaseManifest> {
     }
     crate::edition::check_endpoint(&url)?;
     manifest::check_download_url(&url)?;
-    let signed: SignedManifest = http_client()?
-        .get(&url)
-        .timeout(Duration::from_secs(10)) // below the app's 15 s request timeout
-        .send()
-        .await
-        .with_context(|| format!("fetching {url}"))?
-        .error_for_status()
-        .with_context(|| format!("fetching {url}"))?
-        .json()
-        .await
-        .with_context(|| format!("reading {url}"))?;
+    let http = http_client()?;
+    // The main address, then its mirror (a network may block agonso.com). Any
+    // failure counts, also a page that isn't the signed feed: a filter's
+    // block page answers too.
+    let signed: SignedManifest = crate::mirrors::first_ok(&url, |_| true, |url| {
+        let http = http.clone();
+        async move {
+            http.get(&url)
+                .timeout(Duration::from_secs(5)) // two of them stay below the app's 15 s request timeout
+                .send()
+                .await
+                .with_context(|| format!("fetching {url}"))?
+                .error_for_status()
+                .with_context(|| format!("fetching {url}"))?
+                .json::<SignedManifest>()
+                .await
+                .with_context(|| format!("reading {url}"))
+        }
+    })
+    .await?;
     let manifest = signed.verify(&manifest::trusted_keys())?;
     ensure!(
         manifest.channel == config.update_channel,

@@ -37,6 +37,8 @@ struct Inner {
     /// (its dial takes the whole timeout) doesn't hold up the others.
     dialing: Mutex<HashMap<MachineId, Arc<Mutex<()>>>>,
     known_addrs: RwLock<HashMap<MachineId, EndpointAddr>>,
+    /// The relay this endpoint uses, under all its names (empty: n0's or none).
+    relays: Vec<iroh::RelayUrl>,
     /// Limit for what we send over relayed connections (over the plan's limit).
     throttle: Arc<RelayThrottle>,
 }
@@ -50,16 +52,26 @@ impl Node {
         disable_relay: bool,
         relay_url: Option<&str>,
     ) -> Result<Self> {
+        let mut relays = Vec::new();
         let mut builder = if disable_relay {
             Endpoint::builder(presets::N0DisableRelay)
         } else {
             Endpoint::builder(presets::N0)
         };
         if let (false, Some(url)) = (disable_relay, relay_url) {
-            let url: iroh::RelayUrl = url
-                .parse()
-                .map_err(|e| anyhow!("invalid relay_url {url}: {e}"))?;
-            builder = builder.relay_mode(iroh::RelayMode::custom([url]));
+            // The relay under each of its names: iroh homes on the one this
+            // network reaches (a firewall may block the main domain).
+            let urls = crate::mirrors::alternatives(url)
+                .iter()
+                .map(|u| u.parse::<iroh::RelayUrl>().map_err(|e| anyhow!("invalid relay_url {u}: {e}")))
+                .collect::<Result<Vec<_>>>()?;
+            relays = urls.clone();
+            builder = builder.relay_mode(iroh::RelayMode::custom(urls));
+        }
+        // Tests of relayed paths: no direct addresses at all (debug builds only).
+        #[cfg(debug_assertions)]
+        if std::env::var_os("AGONSO_TEST_RELAY_ONLY").is_some() {
+            builder = builder.clear_ip_transports();
         }
         let endpoint = builder
             .secret_key(key)
@@ -73,6 +85,7 @@ impl Node {
                 connections: Mutex::new(HashMap::new()),
                 dialing: Mutex::new(HashMap::new()),
                 known_addrs: RwLock::new(HashMap::new()),
+                relays,
                 throttle: Arc::new(RelayThrottle::default()),
             }),
         })
@@ -136,6 +149,7 @@ impl Node {
             .get(&peer)
             .cloned()
             .unwrap_or_else(|| EndpointAddr::new(peer));
+        let addr = with_relay_twins(addr, &self.inner.relays);
         let conn = tokio::time::timeout(CONNECT_TIMEOUT, self.inner.endpoint.connect(addr, ALPN))
             .await
             .map_err(|_| anyhow!("timed out connecting to {}", peer.fmt_short()))?
@@ -269,8 +283,47 @@ impl Node {
     }
 }
 
+/// `addr` with the other name of each relay it lists ([`crate::mirrors`]):
+/// the peer is reached through either, since both names are one relay, and
+/// this network may block one of them. A peer with no relay known yet gets
+/// ours (`own`): machines of a circle usually share it, and iroh's address
+/// lookup adds the peer's own.
+fn with_relay_twins(addr: EndpointAddr, own: &[iroh::RelayUrl]) -> EndpointAddr {
+    let mut add: Vec<iroh::RelayUrl> = addr
+        .relay_urls()
+        .filter_map(|url| crate::mirrors::twin(url.as_str().trim_end_matches('/').trim_end_matches('.')))
+        .filter_map(|url| url.parse().ok())
+        .collect();
+    if addr.relay_urls().next().is_none() {
+        add.extend(own.iter().cloned());
+    }
+    add.into_iter().fold(addr, |addr, url| addr.with_relay_url(url))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_peer_on_a_relay_with_a_mirror_is_reached_under_both_names() {
+        use iroh::{EndpointAddr, RelayUrl, SecretKey};
+        let Some((main, mirror)) = crate::edition::MIRRORS.iter().find(|(m, _)| m.contains("relay")) else {
+            return; // the public edition has no mirrors
+        };
+        let id = SecretKey::from_bytes(&[7; 32]).public();
+        let main: RelayUrl = main.parse().unwrap();
+        let mirror: RelayUrl = mirror.parse().unwrap();
+        let other: RelayUrl = "https://relay.example.net".parse().unwrap();
+
+        let addr = super::with_relay_twins(EndpointAddr::new(id).with_relay_url(main.clone()), std::slice::from_ref(&other));
+        let urls: Vec<_> = addr.relay_urls().cloned().collect();
+        assert!(urls.contains(&main) && urls.contains(&mirror) && !urls.contains(&other), "{urls:?}");
+
+        let addr = super::with_relay_twins(EndpointAddr::new(id).with_relay_url(other.clone()), std::slice::from_ref(&main));
+        assert_eq!(addr.relay_urls().cloned().collect::<Vec<_>>(), vec![other]);
+
+        let addr = super::with_relay_twins(EndpointAddr::new(id), &[main.clone(), mirror.clone()]);
+        assert_eq!(addr.relay_urls().count(), 2);
+    }
+
     use super::*;
 
     /// Machines that are off must not hold up a connection to one that is on.

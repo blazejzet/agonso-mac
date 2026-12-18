@@ -401,8 +401,23 @@ pub fn worker_url(rendezvous: &str, path: &str) -> String {
     format!("{}{path}", rendezvous.trim().trim_end_matches('/'))
 }
 
-/// POST `body` (already serialized) to the Worker, signed.
+/// POST `body` (already serialized) to the Worker, signed: at `url`, or at its
+/// mirror when the main address can't be reached ([`crate::mirrors`]).
 pub async fn post_signed(
+    http: &reqwest::Client,
+    url: &str,
+    key: &SecretKey,
+    body: Vec<u8>,
+) -> Result<CircleUsageStatus, WorkerError> {
+    // Only "not reached" moves on: what the Worker answers is final.
+    crate::mirrors::first_ok(url, |e: &WorkerError| e.status.is_none(), |url| {
+        let body = body.clone();
+        async move { post_signed_at(http, &url, key, body).await }
+    })
+    .await
+}
+
+async fn post_signed_at(
     http: &reqwest::Client,
     url: &str,
     key: &SecretKey,

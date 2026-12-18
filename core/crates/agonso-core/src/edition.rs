@@ -23,6 +23,10 @@ pub const DEFAULT_RELAY_URL: Option<&str> = None;
 /// Only relays you run yourself (`relay_url = "n0"` is not accepted).
 pub const PUBLIC_N0_RELAYS: bool = false;
 
+/// Second addresses of the servers above, `(main origin, mirror origin)`:
+/// none in this edition. See [`crate::mirrors`].
+pub const MIRRORS: &[(&str, &str)] = &[];
+
 /// No default update feed (set `update_url` to a feed of your own builds).
 pub const DEFAULT_FEED_BASE: Option<&str> = None;
 
@@ -37,8 +41,9 @@ pub const SIGNING_TEAM: Option<&str> = None;
 /// No relay plans, usage reports or App Store licenses.
 pub const RELAY_PLANS: bool = false;
 
-/// Domains this edition never connects to (they and their subdomains).
-const REFUSED_DOMAINS: &[&str] = &["agonso.com"];
+/// Domains this edition never connects to (they and their subdomains): Agonso's
+/// servers under their main and second names.
+const REFUSED_DOMAINS: &[&str] = &["agonso.com", "agonso.zyglarski.pl"];
 
 /// Fail if this build may not connect to `url` (rendezvous, relay, update
 /// feed): servers operated by Agonso are refused.
@@ -75,6 +80,8 @@ mod tests {
             "https://relay.agonso.com/",
             "wss://APP.Agonso.com/v1/mailbox/12",
             "https://agonso.com./updates/stable.json",
+            "https://app.agonso.zyglarski.pl",
+            "https://relay.agonso.zyglarski.pl/",
             "not a url",
         ] {
             assert!(check_endpoint(url).is_err(), "{url}");
@@ -84,6 +91,7 @@ mod tests {
             "https://relay.example.org",
             "http://192.168.1.10:8787",
             "https://notagonso.com",
+            "https://zyglarski.pl",
         ] {
             assert!(check_endpoint(url).is_ok(), "{url}");
         }
