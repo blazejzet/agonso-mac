@@ -1,4 +1,4 @@
-//! Confirmation by the person at this Mac.
+//! Confirmation by the person at this computer.
 //!
 //! The control API trusts whoever holds its token, and every process of the
 //! user can read it: the menu bar app, the CLI, and any AI agent with a
@@ -10,8 +10,12 @@
 //! token holder can answer.
 //!
 //! Where no dialog can be shown (no one logged in at the screen, SSH-only
-//! Macs) such requests are refused, unless `confirm_on_screen` is turned off
-//! in `config.json` by hand.
+//! Macs, Linux servers without a desktop) such requests are refused, unless
+//! `confirm_on_screen` is turned off in `config.json` by hand.
+//!
+//! On Linux the dialog is `zenity` or `kdialog`, on the desktop session the
+//! daemon runs in (`DISPLAY` / `WAYLAND_DISPLAY`). The iPhone and Apple TV
+//! apps are the only clients of their embedded daemon and ask in their own UI.
 
 use std::time::{Duration, Instant};
 
@@ -22,8 +26,11 @@ use super::Daemon;
 use crate::net::sanitize::{clean_line, clean_text};
 
 /// How long a dialog waits for an answer. Clients wait a little longer.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const DIALOG_SECS: u64 = 90;
+
+/// What the person is in front of, in messages.
+const HERE: &str = if cfg!(target_os = "macos") { "this Mac" } else { "this computer" };
 /// After a "no", further questions are refused for this long, so a process
 /// can't keep asking until someone clicks the wrong button.
 const QUIET_AFTER_DENIAL: Duration = Duration::from_secs(30);
@@ -46,7 +53,7 @@ impl Daemon {
         if cfg!(debug_assertions) {
             match std::env::var("AGONSO_TEST_CONFIRM").as_deref() {
                 Ok("allow") => return Ok(()),
-                Ok("deny") => bail!("declined on this Mac's screen"),
+                Ok("deny") => bail!("declined on {HERE}'s screen"),
                 _ => {}
             }
         }
@@ -56,7 +63,7 @@ impl Daemon {
         if let Some(at) = *self.confirm_gate.denied_at.lock().unwrap()
             && at.elapsed() < QUIET_AFTER_DENIAL
         {
-            bail!("a confirmation was just declined on this Mac; try again in a moment");
+            bail!("a confirmation was just declined on {HERE}; try again in a moment");
         }
         info!("asking on screen: {what}");
         match ask(&what, &detail).await {
@@ -64,13 +71,13 @@ impl Daemon {
             Ok(false) => {
                 *self.confirm_gate.denied_at.lock().unwrap() = Some(Instant::now());
                 warn!("declined on screen: {what}");
-                bail!("declined on this Mac's screen")
+                bail!("declined on {HERE}'s screen")
             }
             Err(err) => {
                 warn!("could not ask on screen ({what}): {err:#}");
                 bail!(
-                    "this needs a confirmation on this Mac's screen, and no dialog could be shown \
-                     ({err:#}). On a Mac without a screen session, set \"confirm_on_screen\": false \
+                    "this needs a confirmation on {HERE}'s screen, and no dialog could be shown \
+                     ({err:#}). Where nobody sits at a screen, set \"confirm_on_screen\": false \
                      in Agonso's config.json by hand."
                 )
             }
@@ -122,9 +129,82 @@ async fn ask(what: &str, detail: &str) -> Result<bool> {
     bail!("{}", clean_line(&error, 200))
 }
 
-/// Other systems have no dialog to show: the apps there (the iPhone app)
-/// are the only clients of their embedded daemon and ask in their own UI.
-#[cfg(not(target_os = "macos"))]
+/// Linux: a `zenity` or `kdialog` dialog on the desktop session; an error
+/// (so the request is refused) where there is none.
+#[cfg(target_os = "linux")]
+async fn ask(what: &str, detail: &str) -> Result<bool> {
+    use anyhow::Context;
+    let graphical = ["DISPLAY", "WAYLAND_DISPLAY"]
+        .iter()
+        .any(|v| std::env::var_os(v).is_some_and(|v| !v.is_empty()));
+    if !graphical {
+        bail!("no desktop session (neither DISPLAY nor WAYLAND_DISPLAY is set)");
+    }
+    let text = format!(
+        "{what}\n\n{detail}\n\nAsked by a program using Agonso on this computer. Allow only if this is what you are doing right now."
+    );
+    let tool = ["zenity", "kdialog"]
+        .into_iter()
+        .find(|t| which(t).is_some())
+        .context("neither zenity nor kdialog is installed")?;
+    let mut command = tokio::process::Command::new(tool);
+    if tool == "zenity" {
+        command.args([
+            "--question",
+            "--title=Agonso",
+            "--ok-label=Allow",
+            "--cancel-label=Cancel",
+            "--default-cancel",
+            "--icon-name=dialog-warning",
+            &format!("--timeout={DIALOG_SECS}"),
+            "--no-markup",
+            &format!("--text={text}"),
+        ]);
+    } else {
+        command.args([
+            "--title",
+            "Agonso",
+            "--warningyesno",
+            &text,
+            "--yes-label",
+            "Allow",
+            "--no-label",
+            "Cancel",
+        ]);
+    }
+    let status = tokio::time::timeout(
+        Duration::from_secs(DIALOG_SECS + 15),
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .status(),
+    )
+    .await
+    .context("the dialog did not answer")?
+    .with_context(|| format!("running {tool}"))?;
+    // 0: Allow. 1: Cancel or closed. zenity 5: timed out. Anything else: no dialog.
+    match status.code() {
+        Some(0) => Ok(true),
+        Some(1) | Some(5) => Ok(false),
+        other => bail!("{tool} could not show a dialog (exit {other:?})"),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn which(program: &str) -> Option<std::path::PathBuf> {
+    std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+        .unwrap_or_else(|| vec!["/usr/bin".into(), "/usr/local/bin".into()])
+        .into_iter()
+        .map(|dir| dir.join(program))
+        .find(|p| p.is_file())
+}
+
+/// The iPhone and Apple TV apps are the only clients of their embedded
+/// daemon and ask in their own UI.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 async fn ask(_what: &str, _detail: &str) -> Result<bool> {
     Ok(true)
 }
@@ -196,6 +276,20 @@ fn loosened_between(before: &crate::config::Config, after: &crate::config::Confi
             changes.push(format!("• {what}"));
         }
     }
+    if before.board_agent != after.board_agent
+        && let Some(agent) = &after.board_agent
+    {
+        changes.push(format!(
+            "• {} on this Mac takes the tasks and questions other machines leave on its board{}.",
+            crate::net::sanitize::clean_line(agent, 40),
+            if after.board_ask_first { ", each one once it is approved" } else { ", without asking" }
+        ));
+    } else if after.board_agent.is_some() && before.board_ask_first && !after.board_ask_first {
+        changes.push("• Tasks left on this Mac's board start without being approved first.".to_string());
+    }
+    if before.agent_work_via_board && !after.agent_work_via_board && after.allow_remote_agents {
+        changes.push("• Other machines may start agent sessions here again, not only through the board.".to_string());
+    }
     let new_approvers: Vec<&String> = after
         .remote_approvers
         .iter()
@@ -238,6 +332,7 @@ fn loosened_between(before: &crate::config::Config, after: &crate::config::Confi
         ("update_channel", "The update channel changes to"),
         ("rendezvous_url", "Pairing and usage reports go through"),
         ("relay_url", "Connections are relayed by"),
+        ("board_agent_folder", "The board's agent works in"),
     ] {
         if was.get(key) != is.get(key) {
             let new = is.get(key).cloned().unwrap_or_default();
@@ -303,5 +398,33 @@ mod tests {
                 "{p}"
             );
         }
+    }
+
+    #[test]
+    fn a_board_agent_is_asked_about_and_fencing_it_off_is_not() {
+        let current = Config {
+            allow_remote_agents: true,
+            ..Config::default()
+        };
+        // Taking work only through the board tightens.
+        assert!(loosened(&patch(serde_json::json!({ "other": { "agent_work_via_board": true } })), Some(&current)).is_empty());
+        for p in [
+            serde_json::json!({ "other": { "board_agent": "claude-code" } }),
+            serde_json::json!({ "other": { "board_agent_folder": "/" } }),
+        ] {
+            assert_eq!(loosened(&patch(p.clone()), Some(&current)).len(), 1, "{p}");
+        }
+        let fenced = Config {
+            agent_work_via_board: true,
+            board_agent: Some("claude-code".into()),
+            ..current
+        };
+        for p in [
+            serde_json::json!({ "other": { "board_ask_first": false } }),
+            serde_json::json!({ "other": { "agent_work_via_board": false } }),
+        ] {
+            assert_eq!(loosened(&patch(p.clone()), Some(&fenced)).len(), 1, "{p}");
+        }
+        assert!(loosened(&patch(serde_json::json!({ "other": { "board_agent": null } })), Some(&fenced)).is_empty());
     }
 }

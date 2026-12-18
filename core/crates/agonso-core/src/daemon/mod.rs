@@ -16,6 +16,7 @@
 //! * **control API** — see [`crate::control`].
 
 mod activity_ext;
+mod board_agent;
 mod board_ext;
 mod agents_ext;
 mod approvals;
@@ -182,6 +183,7 @@ pub struct Daemon {
     board: crate::board::Board,
     /// Wakes readers waiting for a new note.
     board_changed: tokio::sync::Notify,
+    board_runs: board_agent::BoardAgentRuns,
     /// The controller's newest list of isolated machines.
     isolation: RwLock<Option<crate::isolation::SignedIsolation>>,
 }
@@ -313,6 +315,7 @@ impl Daemon {
             usage,
             board,
             board_changed: tokio::sync::Notify::new(),
+            board_runs: Default::default(),
             isolation: RwLock::new(isolation),
         }))
     }
@@ -328,6 +331,7 @@ impl Daemon {
         tasks.spawn(self.clone().workshop_git_loop());
         tasks.spawn(self.clone().automation_loop());
         tasks.spawn(self.clone().integrations_loop());
+        tasks.spawn(self.clone().board_agent_loop());
         if crate::edition::RELAY_PLANS {
             tasks.spawn(self.clone().usage_loop());
         }
@@ -524,6 +528,11 @@ impl Daemon {
             latency_ms: if is_self { None } else { peer.rtt_ms },
             last_error: peer.last_error,
             isolated: self.is_isolated(id),
+            board_only: if is_self {
+                self.config().agent_work_via_board
+            } else {
+                peer.status.as_ref().is_some_and(|s| s.board_only)
+            },
         }
     }
 
@@ -1245,6 +1254,10 @@ impl Daemon {
                 let response = self.serve_board_post(peer, note);
                 write_frame(&mut send, &response).await?;
             }
+            Request::BoardApprove { id, approve } => {
+                let response = self.serve_board_approve(peer, &id, approve);
+                write_frame(&mut send, &response).await?;
+            }
             Request::BoardRead { since, thread } => {
                 let notes = self.board.list(since, thread.as_deref());
                 write_frame(&mut send, &Response::Notes { notes }).await?;
@@ -1276,6 +1289,13 @@ impl Daemon {
     }
 
     fn check_remote_agents(&self) -> Result<()> {
+        let config = self.config();
+        ensure!(
+            !config.agent_work_via_board,
+            "{} takes agent work only through its board: leave a task there (MCP board_post, or `agonso board post {} --task \"…\"`)",
+            config.machine_name,
+            slugify(&config.machine_name)
+        );
         ensure!(
             self.config().agents_enabled,
             "{} does not run agent sessions",
@@ -1320,7 +1340,7 @@ impl Daemon {
             services: self.services.visible_to(&peer),
             adapters,
             sessions: self.sessions.list(),
-            accepts_remote_agents: config.allow_remote_agents,
+            accepts_remote_agents: config.allow_remote_agents && !config.agent_work_via_board,
             workshop_digest: if config.workshop_enabled {
                 self.workshop.digest()
             } else {
@@ -1343,6 +1363,7 @@ impl Daemon {
             activity,
             isolation: self.isolation(),
             board: Some(self.board.summary()),
+            board_only: config.agent_work_via_board,
         };
         if fenced {
             status.services.clear();
@@ -2123,6 +2144,19 @@ pub fn instance_running(paths: &Paths) -> bool {
 }
 
 /// Number of `agonso daemon` processes of this user (any version).
+#[cfg(target_os = "linux")]
+pub fn daemon_process_count() -> usize {
+    crate::procs::processes()
+        .values()
+        .filter(|p| {
+            p.args.first().is_some_and(|a| a.ends_with("/agonso") || a == "agonso")
+                && p.args.get(1).is_some_and(|a| a == "daemon")
+        })
+        .count()
+}
+
+/// Number of `agonso daemon` processes of this user (any version).
+#[cfg(not(target_os = "linux"))]
 pub fn daemon_process_count() -> usize {
     std::process::Command::new("/bin/ps")
         .args(["-x", "-o", "command="])

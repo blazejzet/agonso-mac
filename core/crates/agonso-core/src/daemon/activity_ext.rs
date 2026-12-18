@@ -101,6 +101,7 @@ impl Daemon {
     /// How this machine reaches the others, and whose things it uses.
     async fn links(&self) -> Vec<PeerLink> {
         let me = self.id();
+        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
         let mut used: Vec<MachineId> = self
             .forwards
             .list()

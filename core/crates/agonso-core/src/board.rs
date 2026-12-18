@@ -56,6 +56,9 @@ pub enum NoteKind {
 pub enum NoteState {
     #[default]
     Open,
+    /// Waits for someone who may approve on this machine (see
+    /// `board_ask_first`) before its agent starts on it.
+    Asking,
     /// Someone on this machine works on it.
     Taken,
     Done,
@@ -92,6 +95,9 @@ pub struct Note {
     pub replies: u32,
     pub created_at: u64,
     pub updated_at: u64,
+    /// The machine whose person approved it for this machine's agent.
+    #[serde(default)]
+    pub approved_by: Option<MachineId>,
 }
 
 /// A note as it is asked for.
@@ -203,6 +209,7 @@ impl Board {
             replies: 0,
             created_at: now,
             updated_at: now,
+            approved_by: None,
         };
         notes.push(note.clone());
         prune(&mut notes);
@@ -219,6 +226,26 @@ impl Board {
         };
         ensure!(note.kind != NoteKind::Reply, "an answer has no state of its own");
         note.state = state;
+        note.updated_at = now;
+        let note = note.clone();
+        self.save(&notes)?;
+        Ok(note)
+    }
+
+    /// Approve (or decline) a note that waits for approval: it goes back to
+    /// `open` for this machine's agent, or is `closed`.
+    pub fn approve(&self, id: &str, by: MachineId, approve: bool, now: u64) -> Result<Note> {
+        let mut notes = self.notes.lock().unwrap();
+        let Some(note) = notes.iter_mut().find(|n| n.id == id) else {
+            bail!("there is no note '{id}' on this board");
+        };
+        ensure!(note.state == NoteState::Asking, "note '{id}' doesn't wait for approval");
+        if approve {
+            note.state = NoteState::Open;
+            note.approved_by = Some(by);
+        } else {
+            note.state = NoteState::Closed;
+        }
         note.updated_at = now;
         let note = note.clone();
         self.save(&notes)?;
@@ -352,6 +379,7 @@ fn kind_word(kind: NoteKind) -> &'static str {
 fn state_word(state: NoteState) -> &'static str {
     match state {
         NoteState::Open => "open",
+        NoteState::Asking => "waits for approval",
         NoteState::Taken => "taken",
         NoteState::Done => "done",
         NoteState::Closed => "closed",
@@ -441,6 +469,25 @@ mod tests {
     }
 
     #[test]
+    fn a_note_waits_for_approval() {
+        let (_dir, board) = board();
+        let task = board.post(machine(1), new(NoteKind::Task, "deploy"), 10).unwrap();
+        // Only a note that asks can be approved.
+        assert!(board.approve(&task.id, machine(9), true, 11).is_err());
+        board.mark(&task.id, NoteState::Asking, 11).unwrap();
+        let approved = board.approve(&task.id, machine(9), true, 12).unwrap();
+        assert_eq!(approved.state, NoteState::Open);
+        assert_eq!(approved.approved_by, Some(machine(9)));
+        assert!(board.approve(&task.id, machine(9), true, 13).is_err());
+
+        let other = board.post(machine(1), new(NoteKind::Question, "rm -rf?"), 20).unwrap();
+        board.mark(&other.id, NoteState::Asking, 21).unwrap();
+        let declined = board.approve(&other.id, machine(9), false, 22).unwrap();
+        assert_eq!(declined.state, NoteState::Closed);
+        assert_eq!(declined.approved_by, None);
+    }
+
+    #[test]
     fn refuses_what_is_not_a_note() {
         let (_dir, board) = board();
         assert!(board.post(machine(1), new(NoteKind::Task, "  "), 1).is_err());
@@ -477,6 +524,7 @@ mod tests {
                 replies: 0,
                 created_at: i as u64,
                 updated_at: i as u64,
+                approved_by: None,
             })
             .collect();
         prune(&mut notes);

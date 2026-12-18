@@ -11,7 +11,8 @@ use super::Daemon;
 use crate::{
     MachineId,
     board::{NewNote, Note, NoteState, sanitize_notes},
-    control::types::{BoardPostRequest, BoardView, IsolationView},
+    board::NoteKind,
+    control::types::{BoardPostRequest, BoardView, IsolationView, NoteApprovalItem},
     isolation::{Isolation, SignedIsolation, passes},
     net::{Request, Response},
     util::{now_secs, write_json},
@@ -262,9 +263,127 @@ impl Daemon {
 
     /// Change where a note on this machine's board stands.
     pub fn board_mark(&self, id: &str, state: NoteState) -> Result<Note> {
+        // Only the board's agent loop puts a note up for approval.
+        ensure!(state != NoteState::Asking, "a note waits for approval only when the board's agent asks for it");
         let note = self.board.mark(id, state, now_secs())?;
         self.board_changed.notify_waiters();
         Ok(note)
+    }
+
+    // MARK: Approvals
+
+    /// Answer another machine's approval of a note on this board.
+    pub(super) fn serve_board_approve(&self, peer: MachineId, id: &str, approve: bool) -> Response {
+        if !self.accepts_approvals_from(&peer) {
+            return Response::error(format!(
+                "{} doesn't accept approvals from {}",
+                self.config().machine_name,
+                self.machine_name(&peer)
+            ));
+        }
+        match self.board.approve(id, peer, approve, now_secs()) {
+            Ok(note) => {
+                info!(
+                    "{} {} note {id} for the board's agent",
+                    self.machine_name(&peer),
+                    if approve { "approved" } else { "declined" }
+                );
+                self.board_changed.notify_waiters();
+                Response::Note {
+                    note: Box::new(note),
+                }
+            }
+            Err(err) => Response::error(err),
+        }
+    }
+
+    /// Approve or decline a note on `machine`'s board (confirmed on screen
+    /// by the caller, as approving a script is).
+    pub async fn board_approve(&self, machine: Option<&str>, id: &str, approve: bool) -> Result<Note> {
+        let target = self.resolve_machine(machine.unwrap_or("self"))?;
+        if target == self.id() {
+            let note = self.board.approve(id, self.id(), approve, now_secs())?;
+            self.board_changed.notify_waiters();
+            return Ok(note);
+        }
+        self.check_reachable(&target)?;
+        let request = Request::BoardApprove {
+            id: id.to_string(),
+            approve,
+        };
+        let response = tokio::time::timeout(PEER_TIMEOUT, self.node.request(target, &request))
+            .await
+            .map_err(|_| anyhow!("{} did not answer in time", self.machine_name(&target)))??;
+        match response.into_result()? {
+            Response::Note { note } => Ok(*note),
+            _ => bail!("{} did not take the approval", self.machine_name(&target)),
+        }
+    }
+
+    /// Notes that wait for approval, here and on every member that shows
+    /// them, with their text (read from those boards).
+    pub(super) async fn note_approvals(&self) -> Vec<NoteApprovalItem> {
+        let mut items = Vec::new();
+        let me = self.id();
+        for note in self.board.list(0, None).into_iter().filter(|n| n.state == NoteState::Asking) {
+            items.push(self.note_item(me, &note.id, note.kind, note.author, note.agent, note.text, note.created_at, true).await);
+        }
+        let peers: Vec<(MachineId, crate::net::PeerStatus)> = self
+            .peers
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|(id, p)| p.online && self.is_member(id))
+            .filter_map(|(id, p)| p.status.clone().map(|s| (*id, s)))
+            .collect();
+        for (peer, status) in peers {
+            let Some(board) = &status.board else { continue };
+            for meta in board.notes.iter().filter(|n| n.state == NoteState::Asking) {
+                // The summary has no text: ask that board for this one note.
+                let request = Request::BoardRead {
+                    since: 0,
+                    thread: Some(meta.id.clone()),
+                };
+                let text = match tokio::time::timeout(Duration::from_secs(4), self.node.request(peer, &request)).await {
+                    Ok(Ok(Response::Notes { mut notes })) => {
+                        sanitize_notes(&mut notes);
+                        notes.into_iter().find(|n| n.id == meta.id).map(|n| n.text).unwrap_or_default()
+                    }
+                    _ => String::new(),
+                };
+                items.push(
+                    self.note_item(peer, &meta.id, meta.kind, meta.author, meta.agent.clone(), text, meta.created_at,
+                                   status.accepts_approvals_from_you)
+                        .await,
+                );
+            }
+        }
+        items
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn note_item(
+        &self,
+        machine: MachineId,
+        id: &str,
+        kind: NoteKind,
+        author: MachineId,
+        agent: Option<String>,
+        text: String,
+        created_at: u64,
+        can_approve: bool,
+    ) -> NoteApprovalItem {
+        NoteApprovalItem {
+            machine: self.machine_view(&machine).await,
+            id: id.to_string(),
+            kind,
+            author,
+            author_name: self.machine_name(&author),
+            agent,
+            text,
+            created_at,
+            can_approve,
+        }
     }
 
     fn check_reachable(&self, id: &MachineId) -> Result<()> {

@@ -1,9 +1,12 @@
 //! Models: every model server in the circle under one OpenAI-compatible
 //! address on every machine (`http://127.0.0.1:7781/v1`).
 //!
-//! * [`ModelProvider`] — a kind of local model server (LM Studio, Ollama,
-//!   MLX, DeepFellow, or any configured OpenAI-compatible endpoint). Version 1
-//!   forwards servers that are already running; it never launches models.
+//! * [`ModelProvider`] — a kind of local model server (DeepFellow Infra, LM
+//!   Studio, Ollama, MLX, or any configured OpenAI-compatible endpoint).
+//!   Agonso forwards servers that are already running; it never launches models.
+//! * [`deepfellow`] — DeepFellow Infra, the base inference server: looked
+//!   for first, preferred when a model runs in several places on a machine,
+//!   and reached with the API key of its installation.
 //! * Sharing a local server with the circle is explicit: it becomes a service
 //!   with protocol `openai` (security principle 2).
 //! * [`gateway`] — the local OpenAI-compatible endpoint that aggregates
@@ -12,6 +15,7 @@
 //!   [`access`] keeps the keys and requests.
 
 pub mod access;
+pub mod deepfellow;
 pub mod gateway;
 pub mod local_mlx;
 
@@ -48,7 +52,8 @@ impl ModelProvider for KnownServer {
     }
 }
 
-/// Model servers probed by default. DeepFellow and others are added through
+/// Model servers probed by default, DeepFellow Infra first (its port from its
+/// installation, see [`deepfellow::find_install`]). Others are added through
 /// `model_servers` in the configuration.
 pub fn builtin_providers() -> Vec<KnownServer> {
     let known = |id: &str, name: &str, port| KnownServer {
@@ -57,6 +62,7 @@ pub fn builtin_providers() -> Vec<KnownServer> {
         port,
     };
     vec![
+        known(deepfellow::ID, deepfellow::NAME, deepfellow::DEFAULT_PORT),
         known("lmstudio", "LM Studio", 1234),
         known("ollama", "Ollama", 11434),
         known("mlx", "MLX (mlx_lm.server)", 8080),
@@ -144,7 +150,8 @@ pub struct Detection {
 
 /// Detect which providers are running locally. `key_for(port)` is Agonso's
 /// key for that port, if any. A server that wants a key is only listed when
-/// it is DeepFellow Local MLX (Agonso can ask it for one).
+/// it is DeepFellow Local MLX (Agonso can ask it for one) or DeepFellow Infra
+/// (its key can be set).
 pub async fn detect(
     providers: &[KnownServer],
     key_for: impl Fn(u16) -> Option<String>,
@@ -152,11 +159,17 @@ pub async fn detect(
     let probes = providers.iter().map(|p| {
         let key = key_for(p.port);
         async move {
-            let (probe, version) =
-                tokio::join!(probe(p.port, key.as_deref()), local_mlx::identify(p.port));
+            let infra = async {
+                p.id == deepfellow::ID && deepfellow::identify(p.port).await
+            };
+            let (probe, version, infra) = tokio::join!(
+                probe(p.port, key.as_deref()),
+                local_mlx::identify(p.port),
+                infra
+            );
             let (models, unauthorized) = match probe? {
                 Probe::Models(models) => (models, false),
-                Probe::Unauthorized if version.is_some() => (Vec::new(), true),
+                Probe::Unauthorized if version.is_some() || infra => (Vec::new(), true),
                 Probe::Unauthorized => return None,
             };
             Some(Detection {

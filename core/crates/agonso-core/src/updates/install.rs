@@ -48,7 +48,8 @@ impl InstallTarget {
         }
         let cargo_build = text.contains("/target/debug/")
             || text.contains("/target/release/")
-            || (text.contains("/target/") && text.contains("-apple-darwin/"));
+            || (text.contains("/target/")
+                && (text.contains("-apple-darwin/") || text.contains("-linux-gnu/")));
         if cargo_build {
             return Self::Unsupported {
                 reason: "this is a development build — rebuild it from source".into(),
@@ -79,7 +80,7 @@ impl InstallTarget {
     pub fn artifact_key(&self) -> Option<&'static str> {
         match self {
             Self::AppBundle { .. } => Some(artifacts::MACOS_APP),
-            Self::Binary { .. } => Some(artifacts::MACOS_CLI),
+            Self::Binary { .. } => artifacts::this_cli(),
             _ => None,
         }
     }
@@ -209,6 +210,7 @@ fn plist_value(bundle: &Path, key: &str) -> Result<String> {
 }
 
 /// The signing team of `path` (`None` for ad-hoc or unsigned code).
+#[cfg(target_os = "macos")]
 fn team_id(path: &Path) -> Option<String> {
     let output = run(
         "/usr/bin/codesign",
@@ -224,9 +226,17 @@ fn team_id(path: &Path) -> Option<String> {
         .map(String::from)
 }
 
+/// Linux has no code signatures: the release manifest is signed (ed25519)
+/// and names the archive's SHA-256, which the download was checked against.
+#[cfg(not(target_os = "macos"))]
+fn verify_signature(_new: &Path, _current: &Path) -> Result<()> {
+    Ok(())
+}
+
 /// The new code is validly signed: by this edition's developer team when it
 /// has one (whatever the installed copy is signed with: a copy that lost its
 /// signature must not accept anybody's), else by the installed copy's team.
+#[cfg(target_os = "macos")]
 fn verify_signature(new: &Path, current: &Path) -> Result<()> {
     run_ok(
         "/usr/bin/codesign",

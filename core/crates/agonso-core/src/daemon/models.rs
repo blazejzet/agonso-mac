@@ -9,7 +9,7 @@ use super::Daemon;
 use crate::{
     control::types::{ExposeRequest, ModelsView, ShareModelRequest},
     models::{
-        self, DetectedServer, Detection, KnownServer, ServerAccess,
+        self, DetectedServer, Detection, KnownServer, ServerAccess, deepfellow,
         gateway::{Backend, ModelDirectory},
     },
     services::{ServiceInfo, ServiceProvider, docker::DockerProvider, tunnel::BoxDuplex},
@@ -51,18 +51,46 @@ impl ModelDirectory for Directory {
 }
 
 impl Daemon {
-    fn model_providers(&self) -> Vec<KnownServer> {
-        let mut providers = models::builtin_providers();
-        providers.extend(self.config().model_servers);
+    fn model_providers(&self, infra: Option<&deepfellow::Install>) -> Vec<KnownServer> {
+        let config = self.config();
+        let mut providers = if config.builtin_model_servers {
+            models::builtin_providers()
+        } else {
+            Vec::new()
+        };
+        providers.extend(config.model_servers);
+        // DeepFellow Infra where its installation put it.
+        if let Some(install) = infra {
+            for p in providers.iter_mut().filter(|p| p.id == deepfellow::ID) {
+                p.port = install.port;
+            }
+        }
         providers
     }
 
     /// Model servers running on this machine, with sharing and Agonso's
-    /// registration (DeepFellow Local MLX) filled in.
+    /// access (DeepFellow Local MLX's registration, DeepFellow Infra's key)
+    /// filled in.
     async fn detect_model_servers(&self) -> Vec<Detection> {
         let access = &self.model_access;
-        let mut detections =
-            models::detect(&self.model_providers(), |port| access.key_for_port(port)).await;
+        let infra = deepfellow::find_user_install();
+        let infra_key = |port: u16| {
+            infra
+                .as_ref()
+                .filter(|i| i.port == port)
+                .and_then(|i| i.api_key.clone())
+        };
+        let mut detections = models::detect(&self.model_providers(infra.as_ref()), |port| {
+            access.key_for_port(port).or_else(|| infra_key(port))
+        })
+        .await;
+        for d in &mut detections {
+            if d.server.id == deepfellow::ID && d.server.name == deepfellow::NAME {
+                let key = infra_key(d.server.port);
+                access.use_installation_key(&d.server.id, d.server.port, key.as_deref());
+                d.server.access = Some(self.infra_access(d, infra.as_ref(), key.is_some()));
+            }
+        }
         for d in &mut detections {
             let server = &mut d.server;
             server.shared = self
@@ -76,6 +104,60 @@ impl Daemon {
             }
         }
         detections
+    }
+
+    /// Where Agonso's key for DeepFellow Infra stands.
+    fn infra_access(
+        &self,
+        d: &Detection,
+        install: Option<&deepfellow::Install>,
+        installation_key: bool,
+    ) -> ServerAccess {
+        let own = self.model_access.has_own_key(&d.server.id);
+        let set_it = format!("set it with `agonso models key {} <key>`", d.server.id);
+        let (state, message) = match (d.unauthorized, own, installation_key) {
+            (false, true, _) => ("approved", None),
+            (false, false, true) => (
+                "approved",
+                install.map(|i| format!("key from {}", i.dir.display())),
+            ),
+            (false, false, false) => ("none", None),
+            (true, true, _) => ("revoked", Some(format!("it refuses the key Agonso was given; {set_it}"))),
+            (true, false, true) => (
+                "revoked",
+                Some(format!("it refuses the key of its installation; {set_it}")),
+            ),
+            (true, false, false) => (
+                "none",
+                Some(format!("Agonso doesn't know its API key; {set_it}")),
+            ),
+        };
+        ServerAccess {
+            state: state.into(),
+            key_required: d.unauthorized,
+            message,
+        }
+    }
+
+    /// Give Agonso the API key of a model server on this machine (DeepFellow
+    /// Infra), or drop it (`None`). It stays on this machine.
+    pub async fn set_model_server_key(&self, server: &str, key: Option<String>) -> Result<ServerAccess> {
+        let key = key.map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
+        let port = match self
+            .detected_model_servers()
+            .await
+            .into_iter()
+            .find(|s| s.id == server)
+        {
+            Some(found) => found.port,
+            None => self
+                .model_providers(deepfellow::find_user_install().as_ref())
+                .into_iter()
+                .find(|p| p.id == server)
+                .map(|p| p.port)
+                .ok_or_else(|| anyhow!("no model server '{server}' is known on this machine"))?,
+        };
+        Ok(self.model_access.set_key(server, port, key))
     }
 
     /// Model servers running on this machine (marked `shared` when exposed).

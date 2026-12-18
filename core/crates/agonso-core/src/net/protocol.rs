@@ -121,6 +121,9 @@ pub enum Request {
         #[serde(default)]
         thread: Option<String>,
     },
+    /// Approve (or decline) a note on your board for your agent (only from
+    /// machines you accept approvals from). → [`Response::Note`]
+    BoardApprove { id: String, approve: bool },
 }
 
 impl Request {
@@ -253,6 +256,9 @@ pub struct PeerStatus {
     /// The peer's board, without text (see [`crate::board`]).
     #[serde(default)]
     pub board: Option<crate::board::BoardSummary>,
+    /// Agent work goes to the peer only as notes on its board.
+    #[serde(default)]
+    pub board_only: bool,
 }
 
 fn default_kind() -> String {
@@ -337,6 +343,7 @@ mod tests {
             activity: None,
             isolation: None,
             board: None,
+            board_only: false,
         };
         let json = serde_json::to_vec(&Response::Status(Box::new(status))).unwrap();
         let back: Response = serde_json::from_slice(&json).unwrap();
@@ -369,6 +376,7 @@ mod tests {
             replies: 0,
             created_at: 1,
             updated_at: 2,
+            approved_by: None,
         };
         let response = Response::Notes { notes: vec![note.clone()] };
         let back: Response = serde_json::from_slice(&serde_json::to_vec(&response).unwrap()).unwrap();

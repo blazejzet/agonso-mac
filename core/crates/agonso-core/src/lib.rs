@@ -49,6 +49,7 @@ pub mod models;
 pub mod net;
 pub mod pairing;
 pub mod power;
+pub mod procs;
 pub mod projects;
 pub mod services;
 pub mod ssh;

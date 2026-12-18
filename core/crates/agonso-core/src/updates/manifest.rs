@@ -34,6 +34,23 @@ pub mod artifacts {
     pub const MACOS_APP: &str = "macos-app";
     /// `agonso-<version>-macos/agonso` as a `.tar.gz`.
     pub const MACOS_CLI: &str = "macos-cli";
+    /// `agonso-<version>-linux-arm64/agonso` as a `.tar.gz` (DGX Spark, …).
+    pub const LINUX_ARM64_CLI: &str = "linux-arm64-cli";
+    /// `agonso-<version>-linux-x64/agonso` as a `.tar.gz`.
+    pub const LINUX_X64_CLI: &str = "linux-x64-cli";
+
+    /// The standalone binary for the system this copy runs on.
+    pub const fn this_cli() -> Option<&'static str> {
+        if cfg!(target_os = "macos") {
+            Some(MACOS_CLI)
+        } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+            Some(LINUX_ARM64_CLI)
+        } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            Some(LINUX_X64_CLI)
+        } else {
+            None
+        }
+    }
 }
 
 /// One release on one channel.

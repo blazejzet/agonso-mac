@@ -122,6 +122,33 @@ passed on in every status answer; a machine takes a valid one with a higher
 still can't reach the others, and one that the others don't know about yet
 still refuses them. Daemons from before 0.6.18 don't enforce it.
 
+### Machines that take agent work only through their board
+
+A machine can be set to take agent work **only through its board**
+(`agent_work_via_board`, set by the controller with `agonso config --machine
+<m> set agent-work-via-board true`). Other machines can no longer start or
+steer agent sessions there (`check_remote_agents` refuses with a pointer to
+the board, and the status says `accepts_remote_agents: false`,
+`board_only: true`); everything else (services, folders, SSH, models) still
+works. Agonso Hive draws such a machine behind a fence with its own board.
+
+Its own **board agent** (`board_agent`, e.g. `claude-code`; a loosening
+change, confirmed on that machine's screen) takes the tasks and questions
+left there, one at a time (`daemon/board_agent.rs`). With `board_ask_first`
+(on by default) a new note first waits for approval (`asking`): the
+controller or a `remote_approvers` machine such as the user's iPhone sees it
+in `GET /v1/approvals` (`notes`, with the text read from that board) and
+answers with `POST /v1/board/approve` (`agonso board approve <machine> <id>
+[--decline]`; approving is confirmed on screen), which reaches the board's
+machine as `BoardApprove`; that machine checks the approver itself. An
+approved note is marked `taken` and the agent starts in an ordinary Agonso
+session in `board_agent_folder` (default `~/Agonso Board`), with the note as
+its prompt and the instruction to answer with `board_post` and mark the note
+with `board_mark`. When its session ends and the note is still `taken`, the
+loop marks it done if the agent answered, otherwise closes it with a short
+answer saying so. A declined note is `closed` and the agent never sees it.
+Only the loop puts a note into `asking`.
+
 ## Services and names
 
 - A service is a local TCP port the user explicitly exposed, to the whole circle
@@ -134,12 +161,28 @@ still refuses them. Daemons from before 0.6.18 don't enforce it.
 
 ## Models
 
-Each daemon detects running OpenAI-compatible servers (LM Studio :1234,
-Ollama :11434, MLX :8080, plus `model_servers` from config, e.g. DeepFellow).
-Sharing one makes it an `openai` service. The gateway at
+Each daemon detects running OpenAI-compatible servers: DeepFellow Infra
+first (:8086), then LM Studio :1234, Ollama :11434, MLX :8080, plus
+`model_servers` from config (`builtin_model_servers: false` probes only
+those). Sharing one makes it an `openai` service. The gateway at
 `http://127.0.0.1:7781/v1` lists every reachable model as `id` and
 `<machine>/<id>` and routes requests by the `model` field, streaming responses
-through. Version 1 never launches models.
+through; for a model several servers of one machine have, the first listed
+wins. Agonso never launches models.
+
+**DeepFellow Infra** (`models/deepfellow.rs`) is the base inference server:
+it runs models on the machine's GPUs (vLLM, SGLang, Ollama, MLX…) behind one
+OpenAI-compatible API, and wants its API key on every request. Agonso
+recognizes it without the key (`GET /health` is `"OK"` and its OpenAPI
+document lists its own endpoints), reads the installation the `deepfellow`
+CLI made (`~/.deepfellow/infra/.env`: `DF_INFRA_PORT`, `DF_INFRA_API_KEY`;
+newer Infras keep the key in `<storage>/config.json`, which wins), and adds
+the key to requests on this machine (`services::keyed`), for local callers
+and for the circle alike, so it never leaves the machine. A key the user
+gives (`agonso models key deepfellow`, read from standard input; `POST
+/v1/models/key/<server>`) is stored in `model-access.json` (0600) and wins
+over the installation's. When the Infra refuses the key, `agonso models`
+says so and how to set one.
 
 ## Workshop
 
@@ -432,20 +475,47 @@ on a headless Mac and every circle member behave the same:
    is signed (ed25519, context `agonso/update-manifest/1`) by a release key
    compiled into the binary (`updates::manifest::TRUSTED_KEYS`). The website and
    download host are not trusted.
-2. The artifact for this install kind (`macos-app` zip or `macos-cli` tarball)
-   is downloaded and must match the manifest's size and SHA-256.
-3. The new app/binary must pass `codesign --verify --deep --strict`, report the
-   expected version and bundle id, and — when the installed copy has a
-   developer team — be signed by the same team. The swap is two renames in the
-   same folder (rolled back if the second fails).
-4. The daemon restarts once no agent session runs on this Mac: under launchd
-   it exits with 75 and `KeepAlive` restarts it; otherwise it starts the new
-   binary (see `launcher`), which waits for the old process to exit. The app compares its
+2. The artifact for this install kind (`macos-app` zip, `macos-cli`,
+   `linux-arm64-cli` or `linux-x64-cli` tarball) is downloaded and must match
+   the manifest's size and SHA-256.
+3. On macOS the new app/binary must pass `codesign --verify --deep --strict`,
+   report the expected version and bundle id, and — when the installed copy
+   has a developer team — be signed by the same team. Linux has no code
+   signatures: the signed manifest and its SHA-256 are the check, and the
+   binary must report the expected version. The swap is a rename in the same
+   folder (two for the app, rolled back if the second fails).
+4. The daemon restarts once no agent session runs on this machine: under
+   launchd or the systemd user unit it exits with 75 and `KeepAlive` /
+   `Restart=on-failure` restarts it; otherwise it starts the new binary (see
+   `launcher`), which waits for the old process to exit. The app compares its
    running version with the bundle on disk and relaunches itself.
 
 Releases are published with `scripts/release.sh` + `scripts/publish-release.sh`
 (artifacts on agonso.com under `/releases/<version>/`, stable links
-`/download/mac` and `/download/cli`). Phones never self-update (App Store).
+`/download/mac`, `/download/cli`, `/download/linux-arm64`,
+`/download/linux-x64`, and the Linux installer `/install.sh`). Phones never
+self-update (App Store).
+
+## Linux
+
+The daemon and CLI build for Linux (arm64 and x86_64, glibc 2.28 or newer)
+with `scripts/build-linux.sh` (cargo-zigbuild on a Mac). The same code runs;
+what differs:
+
+- **Home**: `$XDG_DATA_HOME/agonso` (`~/.local/share/agonso`).
+- **Autostart**: `agonso autostart on` writes a systemd user unit
+  (`~/.config/systemd/user/agonso.service`, `AGONSO_SUPERVISED=1`,
+  `Restart=on-failure`). A server nobody logs in to needs `loginctl
+  enable-linger`. `packaging/linux/install.sh` (also
+  `https://agonso.com/install.sh`) puts the binary in `~/.local/bin` and turns
+  autostart on; nothing needs root.
+- **Confirmations**: a `zenity` or `kdialog` dialog on the desktop session
+  (`DISPLAY` / `WAYLAND_DISPLAY`). Without one the request is refused, as on
+  an SSH-only Mac, unless `confirm_on_screen` is turned off by hand.
+- **Processes and ports** come from `/proc` (`procs.rs`): `ps` and `lsof`
+  differ or are missing.
+- Not on Linux yet: mounting other machines' projects (NFS, macOS only),
+  keeping awake, sharing the screen, agent credentials in the Keychain.
 
 ## Security principles → mechanisms
 

@@ -36,7 +36,7 @@ pub const INSTRUCTIONS: &str = "Agonso links the user's Macs into a circle, peer
 - Shell on another machine: `ssh <machine slug>.agonso` (also scp, rsync, git) works without a password for machines that share SSH (keys are exchanged by Agonso); `agonso ssh` lists them.\n\
 - AI models of every machine are available through the OpenAI-compatible gateway (`models_list`).\n\
 - The workshop is a shared folder of reusable scripts and notes synced to every machine: check `workshop_list` before writing a new helper, and save reusable tools there. Never store secrets in it. Every version is kept on every machine: version N of `tools/x.sh` is `.versions/tools/x@vN.sh` in the workshop, so pin a version when you depend on its behavior.\n\
-- Boards: every machine has a board of notes (tasks, questions, threads). `board_read` reads one, `board_post` leaves a note or answers one (reply_to), `board_mark` marks a note on this machine's board taken or done. An isolated machine can be reached only this way, and from an isolated machine only boards are reachable.\n\
+- Boards: every machine has a board of notes (tasks, questions, threads). `board_read` reads one, `board_post` leaves a note or answers one (reply_to), `board_mark` marks a note on this machine's board taken or done. A machine that takes agent work only through its board has an agent of its own answering the tasks and questions left there (after the user approves each one, if it asks first): to have work done there, leave a task with `board_post` and read the answer with `board_read`. An isolated machine can be reached only this way, and from an isolated machine only boards are reachable.\n\
 - Tell the user when you share something, and with whom.";
 const MAX_OUTPUT: usize = 64 * 1024;
 
@@ -375,7 +375,9 @@ async fn call_tool(
                                 format!(
                                     "agents: [{}]{}",
                                     installed.join(", "),
-                                    if a.accepts_remote_agents || m.is_self {
+                                    if m.board_only {
+                                        " (agent work only through its board: board_post a task)"
+                                    } else if a.accepts_remote_agents || m.is_self {
                                         ""
                                     } else {
                                         " (no remote sessions)"

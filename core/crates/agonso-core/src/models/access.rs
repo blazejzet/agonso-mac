@@ -1,5 +1,7 @@
-//! Agonso's API keys for local model servers (DeepFellow Local MLX), and the
-//! access requests that get them.
+//! Agonso's API keys for local model servers, and the access requests that
+//! get them (DeepFellow Local MLX). A key can also be given by hand (`agonso
+//! models key <server> <key>`, DeepFellow Infra), or come from the server's
+//! own installation (DeepFellow Infra, never stored here).
 //!
 //! * On first sight of a DeepFellow Local MLX server Agonso asks it for access
 //!   once. The user approves in the local-mlx menu bar app; the key is stored
@@ -239,6 +241,59 @@ impl ModelAccess {
             None => self.request(server, port, machine_name).await?,
         }
         Ok(self.view(server))
+    }
+
+    /// Use `key` for `server` on `port` from now on (the user gave it); `None`
+    /// drops it. Stored like the keys Local MLX hands out.
+    pub fn set_key(&self, server: &str, port: u16, key: Option<String>) -> ServerAccess {
+        let clear = key.is_none();
+        self.update(server, |e| {
+            e.port = port;
+            e.key = key;
+            e.pending = None;
+            e.client_id = None;
+            e.outcome = clear.then(|| "forgotten".into());
+            e.message = None;
+            e.key_required = false;
+        });
+        if clear {
+            // Callers' own credentials pass again.
+            self.keys.set(port, None);
+        }
+        self.view(server)
+    }
+
+    /// The key `server`'s installation on this machine holds (DeepFellow
+    /// Infra), used unless the user gave one. Kept in memory only.
+    pub fn use_installation_key(&self, server: &str, port: u16, key: Option<&str>) {
+        let own = self
+            .state
+            .lock()
+            .unwrap()
+            .servers
+            .get(server)
+            .is_some_and(|e| e.key.is_some());
+        if own {
+            return;
+        }
+        match key {
+            Some(key) => self.keys.set(port, Some(Credential::Bearer(key.to_string()))),
+            None => {
+                if matches!(self.keys.get(port), Some(Credential::Bearer(_))) {
+                    self.keys.set(port, None);
+                }
+            }
+        }
+    }
+
+    /// Whether the user gave (or Local MLX handed out) a key for `server`.
+    pub fn has_own_key(&self, server: &str) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .servers
+            .get(server)
+            .is_some_and(|e| e.key.is_some())
     }
 
     /// Drop the stored key (and any pending request). The server keeps its

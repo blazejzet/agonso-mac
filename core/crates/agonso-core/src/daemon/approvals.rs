@@ -162,7 +162,10 @@ impl Daemon {
                 });
             }
         }
-        ApprovalsView { items }
+        ApprovalsView {
+            items,
+            notes: self.note_approvals().await,
+        }
     }
 
     /// The content of `path` waiting on `machine` as this machine sees it

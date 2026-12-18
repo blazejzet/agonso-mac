@@ -573,6 +573,16 @@ fn agent_of(path: &Path, home: &Path) -> &'static str {
 
 // ───────────────────────────── processes ─────────────────────────────
 
+/// Linux: the executable as started (`argv[0]`), like macOS `ps -o comm=`.
+#[cfg(target_os = "linux")]
+fn process_table() -> ProcessTable {
+    crate::procs::processes()
+        .into_iter()
+        .map(|(pid, p)| (pid, (p.ppid, p.args.into_iter().next().unwrap_or_default())))
+        .collect()
+}
+
+#[cfg(not(target_os = "linux"))]
 fn process_table() -> ProcessTable {
     let Ok(out) = std::process::Command::new("ps")
         .args(["-axo", "pid=,ppid=,comm="])
@@ -583,6 +593,7 @@ fn process_table() -> ProcessTable {
     parse_process_table(&String::from_utf8_lossy(&out.stdout))
 }
 
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 fn parse_process_table(text: &str) -> ProcessTable {
     text.lines()
         .filter_map(|line| {

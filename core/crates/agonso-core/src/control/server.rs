@@ -70,6 +70,7 @@ pub fn router(daemon: Arc<Daemon>) -> Router {
             "/v1/models/register/{server}",
             post(register_model_server).delete(forget_model_server_key),
         )
+        .route("/v1/models/key/{server}", post(set_model_server_key))
         .route("/v1/desktop", get(desktop_status))
         .route(
             "/v1/desktop/share",
@@ -113,6 +114,7 @@ pub fn router(daemon: Arc<Daemon>) -> Router {
         .route("/v1/activity", get(activity))
         .route("/v1/board", get(board_read).post(board_post))
         .route("/v1/board/mark", post(board_mark))
+        .route("/v1/board/approve", post(board_approve))
         .route("/v1/isolation", get(isolation).post(set_isolation))
         .route("/v1/external/resume", post(external_resume))
         .route("/v1/external/{machine}/{id}", get(external_transcript))
@@ -344,6 +346,20 @@ async fn register_model_server(
     Path(server): Path<String>,
 ) -> ApiResult<crate::models::ServerAccess> {
     Ok(Json(d.register_model_server(&server).await?))
+}
+
+#[derive(Deserialize)]
+struct ModelKeyBody {
+    /// The key; absent or empty drops it.
+    key: Option<String>,
+}
+
+async fn set_model_server_key(
+    State(d): State<AppState>,
+    Path(server): Path<String>,
+    Json(body): Json<ModelKeyBody>,
+) -> ApiResult<crate::models::ServerAccess> {
+    Ok(Json(d.set_model_server_key(&server, body.key).await?))
 }
 
 async fn forget_model_server_key(
@@ -680,6 +696,24 @@ async fn board_mark(
     Json(body): Json<BoardMarkRequest>,
 ) -> ApiResult<crate::board::Note> {
     Ok(Json(d.board_mark(&body.id, body.state)?))
+}
+
+async fn board_approve(
+    State(d): State<AppState>,
+    Json(body): Json<BoardApproveRequest>,
+) -> ApiResult<crate::board::Note> {
+    if body.approve {
+        let place = match body.machine.as_deref() {
+            Some(machine) => format!("on \"{machine}\""),
+            None => "on this Mac".to_string(),
+        };
+        d.confirm_on_screen(
+            &format!("Let the board's agent work {place} on note {}?", body.id),
+            "Another machine left it on that board. Once approved, the agent there starts on it. Read it first.",
+        )
+        .await?;
+    }
+    Ok(Json(d.board_approve(body.machine.as_deref(), &body.id, body.approve).await?))
 }
 
 async fn isolation(State(d): State<AppState>) -> Json<IsolationView> {

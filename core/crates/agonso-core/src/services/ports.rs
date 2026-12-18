@@ -7,7 +7,6 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    process::Command,
     time::Duration,
 };
 
@@ -19,9 +18,21 @@ pub struct Listener {
     pub addr: SocketAddr,
 }
 
-/// All listening TCP sockets of this user's processes (`lsof`).
+/// All listening TCP sockets of this user's processes (`/proc` on Linux).
+#[cfg(target_os = "linux")]
 pub fn listening() -> Vec<Listener> {
-    let Ok(out) = Command::new("/usr/sbin/lsof")
+    let mut seen = HashSet::new();
+    crate::procs::listening()
+        .into_iter()
+        .filter(|l| seen.insert(*l))
+        .map(|(pid, addr)| Listener { pid, addr })
+        .collect()
+}
+
+/// All listening TCP sockets of this user's processes (`lsof`).
+#[cfg(not(target_os = "linux"))]
+pub fn listening() -> Vec<Listener> {
+    let Ok(out) = std::process::Command::new("/usr/sbin/lsof")
         .args(["-nP", "-iTCP", "-sTCP:LISTEN", "-FpPn"])
         .output()
     else {
@@ -31,6 +42,7 @@ pub fn listening() -> Vec<Listener> {
 }
 
 /// Parse `lsof -F pPn` output (`p<pid>`, `P<proto>`, `n<addr>` lines).
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 fn parse_lsof(text: &str) -> Vec<Listener> {
     let mut pid = None;
     let mut seen = HashSet::new();
@@ -54,6 +66,7 @@ fn parse_lsof(text: &str) -> Vec<Listener> {
 }
 
 /// `127.0.0.1:5173`, `[::1]:5173`, `*:3000` → a connectable address.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 fn parse_addr(value: &str) -> Option<SocketAddr> {
     let (host, port) = value.rsplit_once(':')?;
     let port: u16 = port.parse().ok()?;
@@ -65,9 +78,19 @@ fn parse_addr(value: &str) -> Option<SocketAddr> {
     Some(SocketAddr::new(ip, port))
 }
 
-/// Parent of every process (`ps`).
+/// Parent of every process (`/proc` on Linux).
+#[cfg(target_os = "linux")]
 pub fn process_parents() -> HashMap<u32, u32> {
-    let Ok(out) = Command::new("/bin/ps")
+    crate::procs::processes()
+        .into_iter()
+        .map(|(pid, p)| (pid, p.ppid))
+        .collect()
+}
+
+/// Parent of every process (`ps`).
+#[cfg(not(target_os = "linux"))]
+pub fn process_parents() -> HashMap<u32, u32> {
+    let Ok(out) = std::process::Command::new("/bin/ps")
         .args(["-axo", "pid=,ppid="])
         .output()
     else {

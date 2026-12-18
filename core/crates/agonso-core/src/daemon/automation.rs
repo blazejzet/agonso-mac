@@ -55,10 +55,12 @@ pub(super) struct AutomationState {
     http: HashMap<SocketAddr, bool>,
     last_docker: Option<Instant>,
     /// Last automatic mount attempt per `machine/project` (retry backoff).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     mount_attempts: HashMap<String, Instant>,
 }
 
 /// Wait this long before retrying a failed automatic mount.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const MOUNT_RETRY: Duration = Duration::from_secs(60);
 
 impl Daemon {

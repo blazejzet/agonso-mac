@@ -690,6 +690,16 @@ fn access_line(id: &str, name: &str, access: &agonso_core::models::ServerAccess)
     } else {
         ""
     };
+    // DeepFellow Infra: the key comes from its installation, or is given by hand.
+    if id == agonso_core::models::deepfellow::ID {
+        return match access.state.as_str() {
+            "approved" => format!("{name}: Agonso has its API key{note}"),
+            _ => format!(
+                "{name}: no key that works{note}.{needs}",
+                note = access.message.as_deref().map(|m| format!(": {m}")).unwrap_or_default()
+            ),
+        };
+    }
     match access.state.as_str() {
         "approved" => format!("{name}: Agonso has its own key"),
         "pending" => {

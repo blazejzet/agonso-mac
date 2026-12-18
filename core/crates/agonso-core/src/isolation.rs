@@ -99,6 +99,7 @@ pub fn passes(request: &Request) -> bool {
             | Request::RenameSelf { .. }
             | Request::BoardPost { .. }
             | Request::BoardRead { .. }
+            | Request::BoardApprove { .. }
     )
 }
 

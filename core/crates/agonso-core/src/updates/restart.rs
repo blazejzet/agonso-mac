@@ -4,8 +4,9 @@
 //! the iroh endpoint must be released first. So it exits, and something starts
 //! the new binary:
 //!
-//! * under launchd (`agonso autostart on`) — launchd itself: the daemon exits
-//!   with [`RESTART_EXIT_CODE`] and `KeepAlive` brings it back;
+//! * under launchd or systemd (`agonso autostart on`) — the supervisor: the
+//!   daemon exits with [`RESTART_EXIT_CODE`] and `KeepAlive` (launchd) or
+//!   `Restart=on-failure` (systemd) brings it back;
 //! * otherwise — the new `agonso daemon`, started just before exiting (see
 //!   [`crate::launcher`]); it waits for the old process to end before starting.
 //!
@@ -28,9 +29,11 @@ pub const RESTART_EXIT_CODE: i32 = 75;
 /// How long clients trust a restart marker.
 pub const MARKER_TTL: Duration = Duration::from_secs(30);
 
-/// This process was started by the Agonso LaunchAgent.
+/// This process was started by the Agonso LaunchAgent, or the systemd user
+/// unit on Linux (`AGONSO_SUPERVISED`), which restarts it when it exits.
 pub fn under_launchd() -> bool {
     std::env::var("AGONSO_LAUNCHD").is_ok_and(|v| v == "1")
+        || std::env::var("AGONSO_SUPERVISED").is_ok_and(|v| v == "1")
         || std::env::var("XPC_SERVICE_NAME").is_ok_and(|v| v == LAUNCHD_LABEL)
 }
 

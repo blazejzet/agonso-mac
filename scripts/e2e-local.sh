@@ -57,6 +57,7 @@ start_daemon() { # start_daemon <home> <name> <control port> <proxy port> <model
   "proxy_port": $4,
   "models_port": $5,
   "model_servers": [{ "id": "fakellm", "name": "Fake LLM", "port": 18234 }],
+  "builtin_model_servers": false,
   "workshop_dir": "$1/Workshop",
   "mounts_dir": "$1/Mounts",
   "allow_remote_agents": true,

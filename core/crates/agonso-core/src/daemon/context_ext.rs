@@ -67,6 +67,8 @@ impl Daemon {
             }
             if peer.is_some_and(|p| p.device_kind == "mobile") {
                 facts.push("phone".into());
+            } else if m.board_only {
+                facts.push("takes agent work only through its board (leave a task there with board_post)".into());
             } else if accepts == Some(true) {
                 facts.push("accepts agent sessions from other machines".into());
             }

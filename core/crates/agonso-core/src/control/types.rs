@@ -35,6 +35,9 @@ pub struct MachineView {
     /// Reached only through its board (see [`crate::isolation`]).
     #[serde(default)]
     pub isolated: bool,
+    /// Agent work goes to it only as notes on its board.
+    #[serde(default)]
+    pub board_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -682,6 +685,42 @@ pub struct ApprovalItem {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApprovalsView {
     pub items: Vec<ApprovalItem>,
+    /// Notes waiting for approval before a machine's agent starts on them.
+    #[serde(default)]
+    pub notes: Vec<NoteApprovalItem>,
+}
+
+/// A note on a machine's board that waits for approval (`board_ask_first`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NoteApprovalItem {
+    /// Whose board it is on (whose agent would do it).
+    pub machine: MachineView,
+    pub id: String,
+    pub kind: crate::board::NoteKind,
+    pub author: MachineId,
+    pub author_name: String,
+    /// The agent that wrote it, if one did.
+    #[serde(default)]
+    pub agent: Option<String>,
+    /// What it asks for (empty if the machine couldn't be asked).
+    pub text: String,
+    pub created_at: u64,
+    pub can_approve: bool,
+}
+
+/// Approve (or decline) a note for a machine's agent (`POST /v1/board/approve`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BoardApproveRequest {
+    /// Whose board (default: this machine's).
+    #[serde(default)]
+    pub machine: Option<String>,
+    pub id: String,
+    #[serde(default = "yes")]
+    pub approve: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1,7 +1,8 @@
 //! On-disk layout and user configuration.
 //!
 //! Everything Agonso stores lives under one home directory:
-//! `$AGONSO_HOME`, or `~/Library/Application Support/Agonso` on macOS.
+//! `$AGONSO_HOME`, or `~/Library/Application Support/Agonso` on macOS,
+//! `$XDG_DATA_HOME/agonso` (`~/.local/share/agonso`) elsewhere.
 //! Running several daemons on one machine (for testing) is just a matter of
 //! giving each its own `AGONSO_HOME`.
 
@@ -48,7 +49,10 @@ impl Paths {
         let home = if cfg!(target_os = "macos") {
             PathBuf::from(user_home).join("Library/Application Support/Agonso")
         } else {
-            PathBuf::from(user_home).join(".local/share/agonso")
+            match std::env::var_os("XDG_DATA_HOME").filter(|d| !d.is_empty()) {
+                Some(data) => PathBuf::from(data).join("agonso"),
+                None => PathBuf::from(user_home).join(".local/share/agonso"),
+            }
         };
         Ok(Self { home })
     }
@@ -223,6 +227,19 @@ pub struct Config {
     /// Allow other circle machines to start agent sessions on this machine.
     /// Off by default: nothing is shared until the user opts in.
     pub allow_remote_agents: bool,
+    /// Agent work comes to this machine only as notes on its board: other
+    /// machines can't start or drive agent sessions here, whatever
+    /// `allow_remote_agents` says (see [`crate::board`]).
+    pub agent_work_via_board: bool,
+    /// The agent (adapter id, e.g. `claude-code`) that takes the tasks and
+    /// questions left on this machine's board, one at a time, in an Agonso
+    /// session. None: nobody takes them.
+    pub board_agent: Option<String>,
+    /// Before that agent starts on a note, someone who may approve here (the
+    /// controller, `remote_approvers` such as your iPhone) approves it.
+    pub board_ask_first: bool,
+    /// Where that agent works (default: `~/Agonso Board`).
+    pub board_agent_folder: Option<String>,
     /// How often online peers are polled for status (seconds).
     pub gossip_interval_secs: u64,
     /// How often the workshop directory is scanned for changes (seconds).
@@ -265,8 +282,11 @@ pub struct Config {
     pub relay_url: Option<String>,
     /// Port of the OpenAI-compatible model gateway. 0 disables it.
     pub models_port: u16,
-    /// Extra OpenAI-compatible model servers to detect (e.g. DeepFellow).
+    /// Extra OpenAI-compatible model servers to detect, by id, name and port.
     pub model_servers: Vec<crate::models::KnownServer>,
+    /// Also look for the well-known ones (DeepFellow Infra, LM Studio, Ollama,
+    /// MLX) on their usual ports. Off: only `model_servers`.
+    pub builtin_model_servers: bool,
     /// Check for updates at all. Off on phones (the App Store updates them).
     pub updates_enabled: bool,
     /// Download and install new versions without asking.
@@ -309,6 +329,10 @@ impl Default for Config {
             integrations_disabled: Vec::new(),
             vscode_extension_auto: None,
             allow_remote_agents: false,
+            agent_work_via_board: false,
+            board_agent: None,
+            board_ask_first: true,
+            board_agent_folder: None,
             gossip_interval_secs: 5,
             workshop_scan_secs: 3,
             agent_programs: Default::default(),
@@ -333,6 +357,7 @@ impl Default for Config {
             agents_enabled: true,
             models_port: 7781,
             model_servers: Vec::new(),
+            builtin_model_servers: true,
             updates_enabled: edition::DEFAULT_FEED_BASE.is_some(),
             auto_update: true,
             update_channel: "stable".to_string(),

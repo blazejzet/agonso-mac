@@ -42,7 +42,8 @@ enum Command {
     Daemon,
     /// Stop the background daemon.
     Stop,
-    /// Start the daemon at login (macOS LaunchAgent): on, off or status.
+    /// Start the daemon at login (a LaunchAgent on macOS, a systemd user unit
+    /// on Linux): on, off or status.
     Autostart {
         #[arg(value_parser = ["on", "off", "status"], default_value = "status")]
         state: String,
@@ -271,6 +272,18 @@ enum ModelsCommand {
     Register { server: String },
     /// Forget Agonso's key for a model server (revoke it in the server too).
     Forget { server: String },
+    /// Give Agonso a model server's API key (DeepFellow Infra reads it from
+    /// its installation by itself): `agonso models key deepfellow`, then
+    /// paste the key. It stays on this machine.
+    Key {
+        server: String,
+        /// The key (read from standard input when left out, to keep it out of
+        /// the shell's history).
+        key: Option<String>,
+        /// Drop the key given before.
+        #[arg(long, conflicts_with = "key")]
+        clear: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -375,6 +388,15 @@ enum BoardCommand {
         id: String,
         #[arg(value_parser = ["open", "taken", "done", "closed"])]
         state: String,
+    },
+    /// Approve a note that waits for approval, so the board's agent of that
+    /// machine starts on it: `agonso board approve studio 1a2b3c4d5e6f`.
+    Approve {
+        machine: String,
+        id: String,
+        /// Decline it instead: the note is closed.
+        #[arg(long)]
+        decline: bool,
     },
     /// Print notes as they arrive on this machine's board, one JSON object a
     /// line, for a process that answers them. Runs until stopped.
@@ -614,7 +636,7 @@ async fn run(cli: Cli) -> Result<()> {
     if let Command::Autostart { state } = &cli.command {
         match state.as_str() {
             "on" => {
-                // Stop a manually started daemon so launchd owns the process.
+                // Stop a manually started daemon so launchd (systemd) owns the process.
                 if let Ok(client) = ControlClient::connect(&paths).await {
                     let _: Value = client.post("/v1/shutdown", &json!({})).await?;
                     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -622,6 +644,17 @@ async fn run(cli: Cli) -> Result<()> {
                 paths.ensure()?;
                 let plist = autostart::enable(&paths.daemon_log())?;
                 println!("the daemon now starts at login ({})", plist.display());
+                #[cfg(target_os = "linux")]
+                {
+                    let lingering = std::env::var("USER")
+                        .map(|u| std::path::Path::new("/var/lib/systemd/linger").join(u).exists())
+                        .unwrap_or(false);
+                    if !lingering {
+                        println!(
+                            "To keep it running while nobody is logged in (a server): sudo loginctl enable-linger $USER"
+                        );
+                    }
+                }
             }
             "off" => {
                 let removed = autostart::disable()?;
@@ -985,6 +1018,37 @@ async fn run(cli: Cli) -> Result<()> {
                     ),
                 })?;
             }
+            ModelsCommand::Key { server, key, clear } => {
+                let key = if clear {
+                    None
+                } else {
+                    match key {
+                        Some(key) => Some(key),
+                        None => {
+                            if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                                eprint!("API key for {server}: ");
+                            }
+                            let mut line = String::new();
+                            std::io::stdin().read_line(&mut line)?;
+                            Some(line.trim().to_string()).filter(|k| !k.is_empty())
+                        }
+                    }
+                };
+                let given = key.is_some();
+                let access: agonso_core::models::ServerAccess = client
+                    .post(
+                        &format!("/v1/models/key/{}", urlencode(&server)),
+                        &serde_json::json!({ "key": key }),
+                    )
+                    .await?;
+                out.value(&access, || {
+                    if given {
+                        format!("Agonso uses this key for {server} on this machine; it is not shared.")
+                    } else {
+                        format!("Dropped the key for {server}.")
+                    }
+                })?;
+            }
             ModelsCommand::Forget { server } => {
                 let _: agonso_core::models::ServerAccess = client
                     .delete(&format!("/v1/models/register/{}", urlencode(&server)))
@@ -1177,6 +1241,14 @@ async fn run(cli: Cli) -> Result<()> {
                         }
                         "session-mcp" | "session_mcp" => {
                             patch.session_mcp = Some(parse_bool(&value)?)
+                        }
+                        "board-agent" | "board_agent" => {
+                            // `off` / `none` takes the agent away.
+                            let agent = match value.trim() {
+                                "" | "off" | "none" | "null" => Value::Null,
+                                name => Value::String(name.to_string()),
+                            };
+                            patch.other = Some(serde_json::Map::from_iter([("board_agent".to_string(), agent)]));
                         }
                         "remote-approvers" | "remote_approvers" => {
                             patch.remote_approvers = Some(
@@ -2417,6 +2489,25 @@ async fn board(client: &ControlClient, out: &output::Output, command: BoardComma
                 .post("/v1/board/mark", &BoardMarkRequest { id, state })
                 .await?;
             out.value(&note, || format!("{} is {}.", note.id, json!(note.state).as_str().unwrap_or("?")))?;
+        }
+        BoardCommand::Approve { machine, id, decline } => {
+            let note: Note = client
+                .post(
+                    "/v1/board/approve",
+                    &BoardApproveRequest {
+                        machine: Some(machine.clone()),
+                        id,
+                        approve: !decline,
+                    },
+                )
+                .await?;
+            out.value(&note, || {
+                if decline {
+                    format!("Declined {} on {machine}'s board.", note.id)
+                } else {
+                    format!("Approved {}: the board's agent on {machine} starts on it.", note.id)
+                }
+            })?;
         }
         BoardCommand::Watch => {
             // Start from now: only notes that arrive from here on.

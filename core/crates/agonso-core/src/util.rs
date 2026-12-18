@@ -214,7 +214,28 @@ pub fn user_shell() -> String {
             return shell.to_string();
         }
     }
-    "/bin/zsh".to_string()
+    #[cfg(target_os = "linux")]
+    if let Some(shell) = passwd_shell() {
+        return shell;
+    }
+    if cfg!(target_os = "macos") || std::path::Path::new("/bin/zsh").exists() {
+        "/bin/zsh".to_string()
+    } else {
+        "/bin/bash".to_string()
+    }
+}
+
+/// The login shell `/etc/passwd` names for this user (Linux).
+#[cfg(target_os = "linux")]
+fn passwd_shell() -> Option<String> {
+    let user = std::env::var("USER").ok().or_else(|| std::env::var("LOGNAME").ok())?;
+    let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
+    passwd
+        .lines()
+        .map(|l| l.split(':').collect::<Vec<_>>())
+        .find(|f| f.len() >= 7 && f[0] == user)
+        .map(|f| f[6].to_string())
+        .filter(|s| s.starts_with('/') && std::path::Path::new(s).exists())
 }
 
 /// Locate a container engine CLI (`docker`) even with a minimal `PATH`:
