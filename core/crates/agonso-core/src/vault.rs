@@ -38,6 +38,43 @@ pub const DIR: &str = "vault";
 /// Largest secret the vault keeps.
 pub const MAX_SECRET_BYTES: usize = 64 * 1024;
 const INFO: &[u8] = b"agonso-vault-v1";
+/// The name of an export request: every secret at once (not a valid secret name).
+pub const EXPORT_NAME: &str = "*";
+/// Most secrets one export carries.
+pub const MAX_EXPORT: usize = 256;
+
+/// What a phone answers to an export request, as JSON, sealed under the
+/// request id: the secrets it could open, and the names of those it could not.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Export {
+    pub secrets: Vec<ExportedSecret>,
+    #[serde(default)]
+    pub missing: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportedSecret {
+    pub name: String,
+    /// The secret's bytes, base64.
+    pub value_b64: String,
+}
+
+impl Export {
+    /// Parse a phone's answer, keeping only secrets that were asked for.
+    pub fn parse(bytes: &[u8], asked: &[String]) -> Result<Self> {
+        let mut export: Self =
+            serde_json::from_slice(bytes).context("the phone's answer is not an export")?;
+        export.secrets.retain(|s| asked.contains(&s.name));
+        for s in &export.secrets {
+            check_name(&s.name)?;
+            B64.decode(&s.value_b64)
+                .with_context(|| format!("\"{}\" is not base64", s.name))?;
+        }
+        let got: Vec<&String> = export.secrets.iter().map(|s| &s.name).collect();
+        export.missing = asked.iter().filter(|n| !got.contains(n)).cloned().collect();
+        Ok(export)
+    }
+}
 
 /// A public key that may open sealed secrets (a phone's), base64 X9.63.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -312,6 +349,23 @@ pub fn list(workshop: &Path) -> Vec<Sealed> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_export_keeps_what_was_asked_and_names_the_rest() {
+        let asked = vec!["a".to_string(), "b/c".to_string()];
+        let answer = serde_json::json!({
+            "secrets": [
+                { "name": "a", "value_b64": B64.encode(b"one") },
+                { "name": "not-asked", "value_b64": B64.encode(b"x") },
+            ],
+        });
+        let export = Export::parse(&serde_json::to_vec(&answer).unwrap(), &asked).unwrap();
+        assert_eq!(export.secrets.len(), 1);
+        assert_eq!(export.secrets[0].name, "a");
+        assert_eq!(export.missing, vec!["b/c".to_string()]);
+        assert!(Export::parse(b"not json", &asked).is_err());
+        assert!(check_name(EXPORT_NAME).is_err());
+    }
 
     #[test]
     fn sealed_secrets_open_only_with_a_recipient_key() {

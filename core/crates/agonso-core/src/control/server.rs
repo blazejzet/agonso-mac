@@ -123,6 +123,7 @@ pub fn router(daemon: Arc<Daemon>) -> Router {
         .route("/v1/vault/put", post(vault_put))
         .route("/v1/vault/request", post(vault_request))
         .route("/v1/vault/request/{id}", get(vault_wait))
+        .route("/v1/vault/export", post(vault_export))
         .route("/v1/vault/answer", post(vault_answer))
         .route("/v1/vault/key", post(vault_key))
         .route("/v1/external/resume", post(external_resume))
@@ -324,6 +325,23 @@ async fn expose(
     State(d): State<AppState>,
     Json(body): Json<ExposeRequest>,
 ) -> ApiResult<crate::services::ServiceInfo> {
+    let mut body = body;
+    // A server exposed as http that answers TLS (a dev server with --https) is https:
+    // the proxy then speaks TLS to it.
+    if body.protocol.as_deref() == Some("http") {
+        let host = match body.host.as_deref() {
+            None | Some("localhost") => "127.0.0.1",
+            Some(host) => host.trim_start_matches('[').trim_end_matches(']'),
+        };
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            let addr = std::net::SocketAddr::new(ip, body.port);
+            if !crate::services::ports::speaks_http(addr).await
+                && crate::services::tls::speaks_tls(addr).await
+            {
+                body.protocol = Some("https".into());
+            }
+        }
+    }
     Ok(Json(d.expose(body)?))
 }
 
@@ -782,6 +800,10 @@ async fn vault_request(
         &body.reason,
         body.agent,
     )?))
+}
+
+async fn vault_export(State(d): State<AppState>) -> ApiResult<VaultRequestState> {
+    Ok(Json(d.vault_export()?))
 }
 
 #[derive(Deserialize)]

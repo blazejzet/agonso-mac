@@ -118,6 +118,10 @@ final class AppModel {
     private(set) var candidates: [ServiceInfo]?
     private(set) var models: ModelsSnapshot?
     private(set) var workshop: WorkshopSnapshot?
+    /// The vault's contents (Workshop tab); nil from daemons without it.
+    var vault: VaultSnapshot?
+    /// The export of the vault under way or just finished.
+    var vaultExport: VaultExportPhase?
     private(set) var agents: AgentsSnapshot?
     /// Agent sessions started outside Agonso (Agents tab).
     private(set) var external: ExternalSnapshot?
@@ -334,6 +338,7 @@ final class AppModel {
         case .workshop:
             apply(workshop: try await api.workshop())
             approvals = try? await api.approvals()
+            vault = try? await api.vault()
         case .agents:
             apply(agents: try await api.agents())
             if Date.now.timeIntervalSince(lastExternalFetch) >= Self.externalInterval {

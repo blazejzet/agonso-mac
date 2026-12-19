@@ -139,8 +139,21 @@ extension AppModel {
     /// Where a session's dev server on `port` opens from this Mac: directly for local sessions,
     /// through the automatic forward for remote sessions started here.
     func url(forPort port: UInt16, of ref: SessionRef) -> URL? {
-        if ref.machine.isSelf { return URL(string: "http://localhost:\(port)") }
+        if ref.machine.isSelf {
+            // An HTTPS dev server here answers on its own port with its own certificate.
+            let https = services?.local.first { $0.name == ServiceInfo.sessionPortName(port) }?.protocolName == "https"
+            return URL(string: "\(https ? "https" : "http")://localhost:\(port)")
+        }
         guard let forward = autoForward(forPort: port, of: ref) else { return nil }
+        return openURL(for: forward, service: service(for: forward))
+    }
+
+    /// Where a forwarded web service opens: its local port, or for an HTTPS one the by-name
+    /// proxy (which speaks TLS to it, so the browser sees no certificate of another machine).
+    func openURL(for forward: Forward, service: ServiceInfo?) -> URL? {
+        if let service, service.protocolName == "https" {
+            return browserURL(for: service, on: forward.machine)
+        }
         return URL(string: "http://localhost:\(forward.localPort)")
     }
 

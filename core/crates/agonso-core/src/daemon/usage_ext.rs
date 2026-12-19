@@ -76,6 +76,11 @@ enum ReportError {
 }
 
 impl Daemon {
+    /// The circle's plan and usage as last reported by the Worker, if known.
+    pub(super) fn usage_status(&self) -> Option<crate::control::types::CircleUsageStatus> {
+        self.usage.meter.lock().unwrap().file().status.clone()
+    }
+
     pub(super) async fn usage_loop(self: Arc<Self>) {
         // A limit from the last status applies right away (also after a
         // restart); the first report waits until the network is up (bounded).

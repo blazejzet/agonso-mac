@@ -169,10 +169,19 @@ impl PeerStatus {
             r.name = clean_line(&r.name, 120);
             r.reason = clean_line(&r.reason, 300);
             r.agent = r.agent.as_deref().map(|a| clean_line(a, 40));
-            crate::vault::check_name(&r.name).is_ok()
-                && r.reply_key.validate().is_ok()
-                && r.sealed.recipients.len() <= 16
-                && r.sealed.content.len() <= 2 * crate::vault::MAX_SECRET_BYTES
+            let sealed_ok = |s: &crate::vault::Sealed| {
+                s.recipients.len() <= 16 && s.content.len() <= 2 * crate::vault::MAX_SECRET_BYTES
+            };
+            let named = if r.is_export() {
+                !r.bundle.is_empty()
+                    && r.bundle.len() <= crate::vault::MAX_EXPORT
+                    && r.bundle
+                        .iter()
+                        .all(|s| crate::vault::check_name(&s.name).is_ok() && sealed_ok(s))
+            } else {
+                r.bundle.is_empty() && crate::vault::check_name(&r.name).is_ok()
+            };
+            named && r.reply_key.validate().is_ok() && sealed_ok(&r.sealed)
         });
     }
 }

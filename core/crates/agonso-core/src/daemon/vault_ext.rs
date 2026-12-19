@@ -35,6 +35,14 @@ const REQUEST_TTL_SECS: u64 = 10 * 60;
 const MAX_REQUESTS: usize = 16;
 /// Longest single wait of `GET /v1/vault/request/{id}`.
 pub const MAX_WAIT_SECS: u64 = 120;
+/// The first version whose phones answer export requests.
+const EXPORT_SINCE: (u64, u64, u64) = (0, 6, 23);
+
+/// `a.b.c` (anything after a `-` or `+` ignored), if it parses.
+fn version(v: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = v.split(['-', '+']).next()?.split('.').map(|p| p.parse().ok());
+    Some((parts.next()??, parts.next()??, parts.next().flatten().unwrap_or(0)))
+}
 
 enum Outcome {
     Value { value: Vec<u8>, by: String },
@@ -192,6 +200,29 @@ impl Daemon {
             .collect()
     }
 
+    /// The vault is part of the paid plans (official edition). `Err` says why not.
+    pub(super) fn vault_allowed(&self) -> Result<()> {
+        if !crate::edition::RELAY_PLANS {
+            return Ok(()); // no plans in this edition
+        }
+        let status = self.usage_status();
+        let Some(status) = status else {
+            bail!("the vault comes with a paid plan, and this circle's plan is not known yet: try again in a minute");
+        };
+        let plan = &status.plan;
+        let paid = !matches!(plan.id.as_str(), "" | "free")
+            && plan.expires_at.is_none_or(|t| t > now_secs());
+        ensure!(
+            paid,
+            "the vault comes with a paid plan (this circle is on {}): upgrade in the Agonso iPhone app",
+            crate::usage::plan_name(&status)
+        );
+        Ok(())
+    }
+
+    /// The workshop folder the vault lives in. Listing and exporting what is
+    /// there stay open without a plan (the user's own data); storing secrets
+    /// and handing them to agents need [`Self::vault_allowed`].
     fn vault_dir(&self) -> Result<std::path::PathBuf> {
         let config = self.config();
         ensure!(
@@ -209,6 +240,7 @@ impl Daemon {
         note: Option<String>,
     ) -> Result<VaultSecretView> {
         vault::check_name(name)?;
+        self.vault_allowed()?;
         let dir = self.vault_dir()?;
         let recipients: Vec<_> = self
             .vault_phone_keys()
@@ -269,6 +301,7 @@ impl Daemon {
                 machine: id.to_string(),
                 name: self.machine_name(&id),
                 key_id: key.id().unwrap_or_default(),
+                exports: self.phone_exports(&id),
             })
             .collect();
         let secrets = match self.vault_dir() {
@@ -287,6 +320,7 @@ impl Daemon {
             .values()
             .map(|p| VaultRequestView {
                 id: p.info.id.clone(),
+                export: p.info.is_export(),
                 name: p.info.name.clone(),
                 reason: p.info.reason.clone(),
                 agent: p.info.agent.clone(),
@@ -301,6 +335,7 @@ impl Daemon {
             })
             .collect();
         VaultView {
+            unavailable: self.vault_allowed().err().map(|e| e.to_string()),
             own_key_id: self.vault_own_key().and_then(|k| k.id().ok()),
             phones,
             secrets,
@@ -315,6 +350,7 @@ impl Daemon {
         reason: &str,
         agent: Option<String>,
     ) -> Result<VaultRequestState> {
+        self.vault_allowed()?;
         let sealed = vault::read(&self.vault_dir()?, name)?;
         let reason = crate::net::sanitize::clean_line(reason, 300);
         ensure!(
@@ -329,6 +365,62 @@ impl Daemon {
                 .any(|k| k.id().is_ok_and(|id| ids.contains(&id))),
             "no phone of the circle can open \"{name}\" (sealed for keys that are gone)"
         );
+        let agent = agent.map(|a| crate::net::sanitize::clean_line(&a, 40));
+        info!(
+            "vault: {} asks for \"{name}\"",
+            agent.as_deref().unwrap_or("someone")
+        );
+        self.vault_enqueue(name, reason, agent, sealed, Vec::new())
+    }
+
+    /// Ask the phones for every secret at once, to export them; returns the
+    /// request to wait on. Its answer (`value`) is a [`vault::Export`] as JSON.
+    pub fn vault_export(&self) -> Result<VaultRequestState> {
+        let bundle = vault::list(&self.vault_dir()?);
+        ensure!(!bundle.is_empty(), "the vault is empty");
+        ensure!(
+            bundle.len() <= vault::MAX_EXPORT,
+            "the vault holds more than {} secrets, more than one export carries",
+            vault::MAX_EXPORT
+        );
+        let phones = self.vault_phone_keys();
+        ensure!(
+            phones.keys().any(|id| self.phone_exports(id)),
+            "no phone of the circle can export yet: update Agonso on your iPhone"
+        );
+        let recipients: Vec<_> = phones
+            .iter()
+            .filter_map(|(id, key)| Some((key.parse().ok()?, Some(id.to_string()))))
+            .collect();
+        // The phones open `bundle`; `sealed` only says who may answer.
+        let marker = vault::seal(vault::EXPORT_NAME, b"export", &recipients)?;
+        let reason = format!(
+            "Export every secret ({}) to {}",
+            bundle.len(),
+            self.machine_name(&self.id())
+        );
+        info!("vault: export of {} secret(s) asked", bundle.len());
+        self.vault_enqueue(vault::EXPORT_NAME, reason, None, marker, bundle)
+    }
+
+    /// Whether `phone` answers export requests (by the version it reports).
+    fn phone_exports(&self, phone: &MachineId) -> bool {
+        self.peers
+            .read()
+            .unwrap()
+            .get(phone)
+            .and_then(|p| version(&p.status.as_ref()?.version))
+            .is_some_and(|v| v >= EXPORT_SINCE)
+    }
+
+    fn vault_enqueue(
+        &self,
+        name: &str,
+        reason: String,
+        agent: Option<String>,
+        sealed: Sealed,
+        bundle: Vec<Sealed>,
+    ) -> Result<VaultRequestState> {
         self.vault_sweep();
         let mut requests = self.vault.requests.lock().unwrap();
         ensure!(
@@ -341,17 +433,13 @@ impl Daemon {
             id: hex::encode(rand::random::<[u8; 12]>()),
             name: name.to_string(),
             reason,
-            agent: agent.map(|a| crate::net::sanitize::clean_line(&a, 40)),
+            agent,
             created_at: now,
             expires_at: now + REQUEST_TTL_SECS,
             reply_key: key.public(),
             sealed,
+            bundle,
         };
-        info!(
-            "vault: {} asks for \"{name}\" (request {})",
-            info.agent.as_deref().unwrap_or("someone"),
-            info.id
-        );
         let state = VaultRequestState::waiting(&info);
         requests.insert(
             info.id.clone(),
@@ -498,7 +586,12 @@ impl Daemon {
             if sealed.name != pending.info.id {
                 bail!("the answer belongs to another request");
             }
-            let value = pending.key.open(&sealed)?;
+            let mut value = pending.key.open(&sealed)?;
+            if pending.info.is_export() {
+                // Checked here, so the caller gets a well-formed export or nothing.
+                let asked: Vec<String> = pending.info.bundle.iter().map(|s| s.name.clone()).collect();
+                value = serde_json::to_vec(&vault::Export::parse(&value, &asked)?)?;
+            }
             info!("vault: {by} approved request {id}");
             pending.outcome = Some(Outcome::Value { value, by });
         }

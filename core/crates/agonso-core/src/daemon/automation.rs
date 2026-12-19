@@ -51,8 +51,8 @@ const DOCKER_EVERY: Duration = Duration::from_secs(15);
 /// State the automation loop keeps between ticks.
 #[derive(Default)]
 pub(super) struct AutomationState {
-    /// Whether a local address answered HTTP (probed once).
-    http: HashMap<SocketAddr, bool>,
+    /// What a local address answered: `http`, `https` or `tcp` (probed once).
+    http: HashMap<SocketAddr, &'static str>,
     last_docker: Option<Instant>,
     /// Last automatic mount attempt per `machine/project` (retry backoff).
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -150,10 +150,16 @@ impl Daemon {
                 .map(|f| f.to_string_lossy().to_string())
                 .unwrap_or_default();
             for (port, addr) in found {
-                let http = match state.http.get(&addr) {
+                let protocol = match state.http.get(&addr) {
                     Some(known) => *known,
                     None => {
-                        let probed = ports::speaks_http(addr).await;
+                        let probed = if ports::speaks_http(addr).await {
+                            "http"
+                        } else if crate::services::tls::speaks_tls(addr).await {
+                            "https"
+                        } else {
+                            "tcp"
+                        };
                         state.http.insert(addr, probed);
                         probed
                     }
@@ -166,7 +172,7 @@ impl Daemon {
                         ids: vec![session.started_by],
                     },
                     provider: SESSION_PROVIDER.into(),
-                    protocol: if http { "http" } else { "tcp" }.into(),
+                    protocol: protocol.into(),
                     description: Some(format!(
                         "{} session in {folder} ({})",
                         session.adapter_name, session.id

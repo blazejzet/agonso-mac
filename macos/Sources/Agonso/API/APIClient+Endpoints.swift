@@ -160,6 +160,18 @@ extension APIClient {
 
     func syncWorkshop() async throws -> WorkshopSnapshot { try await post("/v1/workshop/sync") }
 
+    // MARK: Vault
+
+    func vault() async throws -> VaultSnapshot { try await get("/v1/vault") }
+
+    /// Ask the phones for every secret at once (one approval there).
+    func exportVault() async throws -> VaultRequestState { try await post("/v1/vault/export") }
+
+    /// Wait up to `wait` seconds for the answer to request `id`.
+    func vaultRequest(_ id: String, wait: Int) async throws -> VaultRequestState {
+        try await withTimeout(TimeInterval(wait + 15)).get("/v1/vault/request/\(id.queryValueEncoded)?wait=\(wait)")
+    }
+
     /// Connect the workshop to a git repository (`remote` nil disconnects).
     func workshopGit(remote: String?, branch: String?) async throws -> WorkshopSnapshot {
         try await asking.post("/v1/workshop/git", body: WorkshopGitRequest(remote: remote, branch: branch))

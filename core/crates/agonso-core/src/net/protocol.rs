@@ -298,8 +298,20 @@ pub struct VaultRequestInfo {
     pub expires_at: u64,
     /// Seal the answer to this one-time key, with the request id as its name.
     pub reply_key: crate::vault::VaultKey,
-    /// The stored secret, for the phone to open.
+    /// The stored secret, for the phone to open. For an export, a marker
+    /// sealed to the phones (they open `bundle` instead).
     pub sealed: crate::vault::Sealed,
+    /// An export (`name` is [`crate::vault::EXPORT_NAME`]): every stored
+    /// secret. The phone opens the ones it can and answers with one
+    /// [`crate::vault::Export`] as JSON. Phones before 0.6.23 drop such requests.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bundle: Vec<crate::vault::Sealed>,
+}
+
+impl VaultRequestInfo {
+    pub fn is_export(&self) -> bool {
+        self.name == crate::vault::EXPORT_NAME
+    }
 }
 
 fn default_kind() -> String {

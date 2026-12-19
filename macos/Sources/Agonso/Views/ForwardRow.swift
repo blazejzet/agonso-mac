@@ -25,7 +25,7 @@ struct ForwardRow: View {
             }
             Spacer()
             if forward.auto, service?.serviceProtocol.isWeb ?? true,
-               let url = URL(string: "http://localhost:\(forward.localPort)") {
+               let url = model.openURL(for: forward, service: service) {
                 Button("Open") { SystemActions.open(url) }
                     .dsButton()
                     .help(url.absoluteString)

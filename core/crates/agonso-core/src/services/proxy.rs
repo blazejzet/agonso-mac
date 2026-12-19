@@ -22,18 +22,26 @@ use crate::MachineId;
 
 /// Maps a machine label (slug) to its id.
 pub type MachineResolver = Arc<dyn Fn(&str) -> Option<MachineId> + Send + Sync>;
+/// The protocol of `service` on a machine, as it announces it (`https` gets TLS).
+pub type ProtocolResolver = Arc<dyn Fn(MachineId, &str) -> Option<String> + Send + Sync>;
 
 const MAX_HEAD: usize = 32 * 1024;
 
-pub async fn serve(port: u16, tunnels: Tunnels, resolve: MachineResolver) -> Result<()> {
+pub async fn serve(
+    port: u16,
+    tunnels: Tunnels,
+    resolve: MachineResolver,
+    protocol: ProtocolResolver,
+) -> Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", port)).await?;
     info!("service proxy on http://<service>.<machine>.localhost:{port}");
     loop {
         let (socket, _) = listener.accept().await?;
         let tunnels = tunnels.clone();
         let resolve = resolve.clone();
+        let protocol = protocol.clone();
         tokio::spawn(async move {
-            if let Err(err) = handle(socket, port, tunnels, resolve).await {
+            if let Err(err) = handle(socket, port, tunnels, resolve, protocol).await {
                 warn!("proxy: {err:#}");
             }
         });
@@ -45,6 +53,7 @@ async fn handle(
     port: u16,
     tunnels: Tunnels,
     resolve: MachineResolver,
+    protocol: ProtocolResolver,
 ) -> Result<()> {
     let mut head = Vec::with_capacity(4096);
     let mut buf = [0u8; 4096];
@@ -111,8 +120,24 @@ async fn handle(
             .await;
         }
     };
-    remote.write_all(&one_request(&head)).await?;
-    pipe(socket, remote).await?;
+    if protocol(machine, &service).as_deref() == Some("https") {
+        let mut remote = match super::tls::connect(remote).await {
+            Ok(remote) => remote,
+            Err(err) => {
+                return respond(
+                    &mut socket,
+                    502,
+                    &format!("{service}.{machine_label}: {err:#}\n"),
+                )
+                .await;
+            }
+        };
+        remote.write_all(&one_request(&head)).await?;
+        pipe(socket, remote).await?;
+    } else {
+        remote.write_all(&one_request(&head)).await?;
+        pipe(socket, remote).await?;
+    }
     Ok(())
 }
 

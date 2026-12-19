@@ -14,9 +14,12 @@ struct ServiceProtocol: Sendable, Hashable, Identifiable {
     /// Speaks HTTP, so it can be opened in a browser through the by-name proxy.
     let isWeb: Bool
 
-    /// Protocols the daemon documents today (`http`, `tcp`, `openai`, and `vnc` for shared screens).
+    /// Protocols the daemon documents today (`http`, `https`, `tcp`, `openai`, and `vnc` for
+    /// shared screens). `https`: a server that speaks TLS; the by-name proxy still serves it as
+    /// http://<name>.<machine>.localhost and speaks TLS to it.
     static let known: [ServiceProtocol] = [
         ServiceProtocol(id: "http", title: "HTTP", isWeb: true),
+        ServiceProtocol(id: "https", title: "HTTPS", isWeb: true),
         ServiceProtocol(id: "tcp", title: "TCP", isWeb: false),
         ServiceProtocol(id: "openai", title: "OpenAI API", isWeb: true),
         ServiceProtocol(id: "vnc", title: "Screen Sharing", isWeb: false),

@@ -45,7 +45,7 @@ dependencies = [
 
 [[package]]
 name = "agonso-cli"
-version = "0.6.22"
+version = "0.6.23"
 dependencies = [
  "agonso-core",
  "anyhow",
@@ -63,7 +63,7 @@ dependencies = [
 
 [[package]]
 name = "agonso-core"
-version = "0.6.22"
+version = "0.6.23"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -98,6 +98,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite 0.27.0",
  "tracing",
  "url",

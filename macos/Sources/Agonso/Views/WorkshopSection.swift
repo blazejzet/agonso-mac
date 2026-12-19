@@ -8,6 +8,9 @@ struct WorkshopSection: View {
         Group {
             if let workshop = model.workshop {
                 folderSection(workshop)
+                if let vault = model.vault {
+                    VaultSection(vault: vault)
+                }
                 if let approvals = model.approvals, !approvals.items.isEmpty {
                     approvalsSection(approvals.items)
                 }

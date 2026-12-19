@@ -20,7 +20,7 @@ can be referred to by name, slug, full id, id prefix (≥ 6 chars) or `self`.
 | PATCH | `/v1/circle/members/{machine}` | `{name}` rename a member (controller only) |
 | POST | `/v1/circle/leave` | forget the circle on this machine |
 | GET | `/v1/services` | → `ServicesView` (local, remote per machine, forwards, proxy port) |
-| POST | `/v1/services` | `ExposeRequest {name, port, protocol?, allow[]}` → `ServiceInfo` |
+| POST | `/v1/services` | `ExposeRequest {name, port, protocol?, allow[]}` → `ServiceInfo`. `protocol`: `http`, `https`, `tcp`, `openai`; an `http` port that answers TLS is kept as `https` (0.6.23) |
 | DELETE | `/v1/services/{name}` | stop exposing |
 | GET | `/v1/services/candidates` | → `[ServiceInfo]` suggestions (Docker, model servers) |
 | POST | `/v1/forwards` | `{machine, service, local_port?}` → `ForwardView` |
@@ -249,13 +249,22 @@ approves on a phone. See core `vault.rs`.
 
 | Route | Purpose |
 |---|---|
-| `GET /v1/vault` | `{own_key_id, phones, secrets: [{name, note, created_at, created_by, readable_by}], requests}` |
+| `GET /v1/vault` | `{unavailable?, own_key_id, phones: [{machine, name, key_id, exports}], secrets: [{name, note, created_at, created_by, readable_by}], requests: [{id, export, name, reason, agent, state, …}]}` |
 | `POST /v1/vault/put` | `{name, value \| value_b64, note?}`: seal to every phone's key |
 | `POST /v1/vault/request` | `{name, reason, agent?}` → `{id, state: "waiting", expires_at}` (10 minutes) |
 | `GET /v1/vault/request/{id}?wait=60` | `{state: waiting \| answered \| declined, value \| value_b64, by}`; an answer is given once |
+| `POST /v1/vault/export` (0.6.23) | every secret at once, after one approval on a phone → a request like the above (`name: "*"`); its `value` is `{secrets: [{name, value_b64}], missing: [names]}` |
 | `POST /v1/vault/key` | phone app: `{public_key: "<base64 X9.63 P-256>"}` |
 | `POST /v1/vault/answer` | phone app: `{machine, id, approve, sealed?}` (sealed to the request's `reply_key`, named by its id) |
 
-`GET /v1/approvals` lists requests the phone can answer as `secrets`.
-CLI: `agonso vault`, `agonso vault put NAME --file F`, `agonso vault get NAME --reason R`.
+`GET /v1/approvals` lists requests the phone can answer as `secrets` (an
+export carries `bundle`, every sealed secret; phones before 0.6.23 drop it,
+`phones[].exports` says which can answer).
+
+Plans (0.6.23, official edition): storing secrets (`put`) and handing them to
+agents (`request`) need a paid plan of the circle; on the free plan they fail
+and `unavailable` says why. Listing and exporting stay open, so the user can
+always take their secrets out. The public edition has no plans.
+CLI: `agonso vault`, `agonso vault put NAME --file F`, `agonso vault get NAME --reason R`,
+`agonso vault export NEW_FOLDER`.
 MCP: `vault_list`, `vault_put`, `vault_get`.

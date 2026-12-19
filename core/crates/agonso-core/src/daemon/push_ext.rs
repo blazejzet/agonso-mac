@@ -482,8 +482,16 @@ impl Daemon {
                 key: format!("vault:{}", request.id),
                 audience: Audience::Only(phones.iter().map(|p| p.to_string()).collect()),
                 kind: "secret",
-                title: format!("{agent} on {machine} asks for a secret"),
-                body: "Open Agonso to see which one and why, and to share it or say no.".into(),
+                title: if request.is_export() {
+                    format!("{machine} asks to export every secret")
+                } else {
+                    format!("{agent} on {machine} asks for a secret")
+                },
+                body: if request.is_export() {
+                    "Open Agonso to share them all with it once, or to say no.".into()
+                } else {
+                    "Open Agonso to see which one and why, and to share it or say no.".into()
+                },
                 session: None,
                 ttl_secs: request.expires_at.saturating_sub(now_secs()).max(60),
             });

@@ -10,6 +10,7 @@
 //! * [`tunnel`] — opening a byte stream to `service` on `machine`.
 //! * [`forward`] — local listeners (`127.0.0.1:port`) that tunnel to a remote service.
 //! * [`proxy`] — one HTTP port routing `service.machine.localhost` by Host header.
+//! * [`tls`] — the proxy's TLS towards services that speak HTTPS.
 //! * [`keyed`] — API keys Agonso adds to requests for local services.
 
 pub mod docker;
@@ -17,6 +18,7 @@ pub mod forward;
 pub mod keyed;
 pub mod ports;
 pub mod proxy;
+pub mod tls;
 pub mod tunnel;
 
 use std::{
@@ -63,7 +65,8 @@ pub struct ServiceInfo {
     pub visibility: Visibility,
     /// Which provider created it (`manual`, `docker`, ...).
     pub provider: String,
-    /// Protocol hint for user interfaces (`http`, `tcp`, `openai`).
+    /// Protocol hint for user interfaces and the proxy (`http`, `https`, `tcp`, `openai`).
+    /// `https`: the proxy serves it as HTTP and speaks TLS to it.
     #[serde(default = "default_protocol")]
     pub protocol: String,
     #[serde(default)]

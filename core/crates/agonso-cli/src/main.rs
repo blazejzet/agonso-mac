@@ -17,7 +17,7 @@ use agonso_core::{
     control::{client::ControlClient, client::urlencode, types::*},
     daemon::{Daemon, RunOutcome},
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 use update::update;
@@ -78,7 +78,7 @@ enum Command {
         /// Machines allowed to use it (names or ids). Default: the whole circle.
         #[arg(long = "to", value_delimiter = ',')]
         to: Vec<String>,
-        /// Protocol hint: http, tcp, openai.
+        /// Protocol: http, https (a server that speaks TLS; others still open it as http://), tcp, openai.
         #[arg(long, default_value = "tcp")]
         protocol: String,
         #[arg(long)]
@@ -2675,6 +2675,39 @@ enum VaultCommand {
         #[arg(long, default_value_t = 300)]
         wait: u64,
     },
+    /// Export every secret into a new folder (one file each), once you
+    /// approve on your phone. The files are plain: keep the folder safe.
+    Export {
+        /// A folder that does not exist yet.
+        dir: std::path::PathBuf,
+        /// Give up after this many seconds.
+        #[arg(long, default_value_t = 300)]
+        wait: u64,
+    },
+}
+
+/// Write an export into `dir` (new): `dir/<name>` per secret, owner-only.
+fn write_export(dir: &std::path::Path, export: &agonso_core::vault::Export) -> Result<()> {
+    use base64::Engine;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    ensure!(!dir.exists(), "{} exists already: give a new folder", dir.display());
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    for secret in &export.secrets {
+        agonso_core::vault::check_name(&secret.name)?;
+        let path = dir.join(&secret.name);
+        if let Some(parent) = path.parent() {
+            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
+        }
+        let bytes = base64::engine::general_purpose::STANDARD.decode(&secret.value_b64)?;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .with_context(|| format!("writing {}", path.display()))?;
+        file.write_all(&bytes)?;
+    }
+    Ok(())
 }
 
 async fn vault(
@@ -2688,6 +2721,9 @@ async fn vault(
             let view: VaultView = client.get("/v1/vault").await?;
             out.value(&view, || {
                 let mut lines = Vec::new();
+                if let Some(why) = &view.unavailable {
+                    lines.push(format!("Not available here: {why}."));
+                }
                 if view.phones.is_empty() {
                     lines.push(
                         "No phone has a vault key yet: open Agonso on your iPhone.".to_string(),
@@ -2766,6 +2802,44 @@ async fn vault(
                         _ => Vec::new(),
                     };
                     std::io::stdout().write_all(&bytes)?;
+                }
+                "declined" => bail!(
+                    "{} declined",
+                    state.by.unwrap_or_else(|| "your phone".into())
+                ),
+                _ => bail!("no answer in {wait} s (request {})", state.id),
+            }
+        }
+        Some(VaultCommand::Export { dir, wait }) => {
+            ensure!(!dir.exists(), "{} exists already: give a new folder", dir.display());
+            let mut state: VaultRequestState = client.post("/v1/vault/export", &serde_json::json!({})).await?;
+            eprintln!("Approve the export on your phone (Agonso → Approvals)…");
+            let deadline = std::time::Instant::now() + Duration::from_secs(wait);
+            while state.state == "waiting" && std::time::Instant::now() < deadline {
+                state = client
+                    .get(&format!("/v1/vault/request/{}?wait=30", state.id))
+                    .await?;
+            }
+            match state.state.as_str() {
+                "answered" => {
+                    let export: agonso_core::vault::Export =
+                        serde_json::from_str(state.value.as_deref().unwrap_or_default())
+                            .context("the export is not readable")?;
+                    write_export(&dir, &export)?;
+                    out.value(&export.missing, || {
+                        let mut text = format!(
+                            "Exported {} secret(s) into {}.",
+                            export.secrets.len(),
+                            dir.display()
+                        );
+                        if !export.missing.is_empty() {
+                            text.push_str(&format!(
+                                "\nThe phone could not open: {}.",
+                                export.missing.join(", ")
+                            ));
+                        }
+                        text
+                    })?;
                 }
                 "declined" => bail!(
                     "{} declined",

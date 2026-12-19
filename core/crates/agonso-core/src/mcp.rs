@@ -44,7 +44,7 @@ pub const INSTRUCTIONS: &str = "Agonso links the user's Macs into a circle, peer
 - AI models of every machine are available through the OpenAI-compatible gateway (`models_list`).\n\
 - The workshop is a shared folder of reusable scripts and notes synced to every machine: check `workshop_list` before writing a new helper, and save reusable tools there. Never store secrets in it as plain files: use the vault. Every version is kept on every machine: version N of `tools/x.sh` is `.versions/tools/x@vN.sh` in the workshop, so pin a version when you depend on its behavior.\n\
 - Boards: every machine has a board of notes (tasks, questions, threads). `board_read` reads one, `board_post` leaves a note or answers one (reply_to), `board_mark` marks a note on this machine's board taken or done. A machine that takes agent work only through its board has an agent of its own answering the tasks and questions left there (after the user approves each one, if it asks first): to have work done there, leave a task with `board_post` and read the answer with `board_read`. An isolated machine can be reached only this way, and from an isolated machine only boards are reachable.\n\
-- Vault: secrets (API keys, tokens, signing keys) are kept sealed to a key that never leaves the user's phone. `vault_put` seals one (e.g. one the user gave you, so they need not paste it again), `vault_list` shows what is there, `vault_get` asks the user's phone for one with a reason: the user approves on the phone (it may take minutes) and only your call gets the value, once. Never write a secret you got this way to a file, a log, the workshop or a board; ask again next time.\n\
+- Vault: secrets (API keys, tokens, signing keys) are kept sealed to a key that never leaves the user's phone. `vault_put` seals one (e.g. one the user gave you, so they need not paste it again), `vault_list` shows what is there, `vault_get` asks the user's phone for one with a reason: the user approves on the phone (it may take minutes) and only your call gets the value, once. Never write a secret you got this way to a file, a log, the workshop or a board; ask again next time. The vault comes with Agonso's paid plans: if `vault_list` says it is not available, tell the user instead of storing the secret elsewhere.\n\
 - Tell the user when you share something, and with whom.";
 const MAX_OUTPUT: usize = 64 * 1024;
 
@@ -238,7 +238,7 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "port": { "type": "integer", "description": "Local port (127.0.0.1)" },
                     "name": { "type": "string", "description": "Service name: lowercase letters, digits, '-' (default: app-<port>)" },
-                    "protocol": { "type": "string", "enum": ["http", "tcp"], "description": "Default http" },
+                    "protocol": { "type": "string", "enum": ["http", "https", "tcp"], "description": "Default http; https for a server that speaks TLS (others still open it as http://<name>.<machine>.localhost)" },
                     "description": { "type": "string" },
                     "to": { "type": "array", "items": { "type": "string" }, "description": "Only these machines (names or slugs); default: the whole circle" }
                 },
@@ -700,6 +700,9 @@ async fn call_tool(
         "vault_list" => {
             let view: VaultView = client.get("/v1/vault").await?;
             let mut out = String::new();
+            if let Some(why) = &view.unavailable {
+                out.push_str(&format!("The vault is not available here: {why}.\n"));
+            }
             if view.phones.is_empty() {
                 out.push_str(
                     "No phone has a vault key yet: the user opens Agonso on their iPhone once.\n",
@@ -961,7 +964,7 @@ async fn call_tool(
             for remote in &view.remote {
                 for s in &remote.services {
                     let how = if view.proxy_port != 0
-                        && (s.protocol == "http" || s.protocol == "openai")
+                        && matches!(s.protocol.as_str(), "http" | "https" | "openai")
                     {
                         format!(
                             "http://{}.{}.localhost:{}",

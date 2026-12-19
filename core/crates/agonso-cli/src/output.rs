@@ -267,7 +267,7 @@ impl Output {
                 println!("  (nothing shared with you)");
             }
             for s in &remote.services {
-                let url = if s.protocol == "http" || s.protocol == "openai" {
+                let url = if matches!(s.protocol.as_str(), "http" | "https" | "openai") {
                     format!(
                         "http://{}.{}.localhost:{}",
                         s.name, remote.machine.slug, v.proxy_port
@@ -696,7 +696,11 @@ fn access_line(id: &str, name: &str, access: &agonso_core::models::ServerAccess)
             "approved" => format!("{name}: Agonso has its API key{note}"),
             _ => format!(
                 "{name}: no key that works{note}.{needs}",
-                note = access.message.as_deref().map(|m| format!(": {m}")).unwrap_or_default()
+                note = access
+                    .message
+                    .as_deref()
+                    .map(|m| format!(": {m}"))
+                    .unwrap_or_default()
             ),
         };
     }

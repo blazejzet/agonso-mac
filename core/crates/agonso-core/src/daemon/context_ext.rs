@@ -68,7 +68,10 @@ impl Daemon {
             if peer.is_some_and(|p| p.device_kind == "mobile") {
                 facts.push("phone".into());
             } else if m.board_only {
-                facts.push("takes agent work only through its board (leave a task there with board_post)".into());
+                facts.push(
+                    "takes agent work only through its board (leave a task there with board_post)"
+                        .into(),
+                );
             } else if accepts == Some(true) {
                 facts.push("accepts agent sessions from other machines".into());
             }
@@ -129,7 +132,7 @@ impl Daemon {
             for r in &view.remote {
                 for s in &r.services {
                     lines.push(match s.protocol.as_str() {
-                        "http" | "openai" => format!(
+                        "http" | "https" | "openai" => format!(
                             "`{}.{}` http://{}.{}.localhost:{}",
                             s.name, r.machine.slug, s.name, r.machine.slug, view.proxy_port
                         ),

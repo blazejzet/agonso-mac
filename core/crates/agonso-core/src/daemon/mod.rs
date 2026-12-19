@@ -358,9 +358,12 @@ impl Daemon {
             let me = self.clone();
             let resolver: proxy::MachineResolver =
                 Arc::new(move |label| me.resolve_machine(label).ok());
+            let me = self.clone();
+            let protocol: proxy::ProtocolResolver =
+                Arc::new(move |machine, service| me.service_protocol(machine, service));
             let tunnels = self.tunnels.clone();
             tasks.spawn(async move {
-                if let Err(err) = proxy::serve(proxy_port, tunnels, resolver).await {
+                if let Err(err) = proxy::serve(proxy_port, tunnels, resolver, protocol).await {
                     warn!("service proxy stopped: {err:#}");
                 }
             });
@@ -572,6 +575,23 @@ impl Daemon {
     }
 
     /// Resolve user input ("studio", "Mac Studio", an id or id prefix, "self").
+    /// The protocol `service` on `machine` announces (this machine's own, or a peer's status).
+    pub fn service_protocol(&self, machine: MachineId, service: &str) -> Option<String> {
+        if machine == self.id() {
+            return self.services.get(service).map(|s| s.protocol);
+        }
+        self.peers
+            .read()
+            .unwrap()
+            .get(&machine)?
+            .status
+            .as_ref()?
+            .services
+            .iter()
+            .find(|s| s.name == service)
+            .map(|s| s.protocol.clone())
+    }
+
     pub fn resolve_machine(&self, input: &str) -> Result<MachineId> {
         let input = input.trim();
         if input.is_empty() || matches!(input, "self" | "local" | "me" | "this") {

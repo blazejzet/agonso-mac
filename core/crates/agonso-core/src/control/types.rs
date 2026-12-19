@@ -1065,6 +1065,9 @@ pub struct PushTestResult {
 /// The vault (`GET /v1/vault`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VaultView {
+    /// Why the vault cannot be used on this machine (no paid plan), if so.
+    #[serde(default)]
+    pub unavailable: Option<String>,
     /// This machine's (a phone's) key id, if it has one.
     pub own_key_id: Option<String>,
     /// Phones whose keys new secrets are sealed to.
@@ -1079,6 +1082,9 @@ pub struct VaultPhoneView {
     pub machine: String,
     pub name: String,
     pub key_id: String,
+    /// It answers export requests (Agonso 0.6.23 or later on the phone).
+    #[serde(default)]
+    pub exports: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1094,6 +1100,9 @@ pub struct VaultSecretView {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VaultRequestView {
     pub id: String,
+    /// An export of every secret (`name` is `*`).
+    #[serde(default)]
+    pub export: bool,
     pub name: String,
     pub reason: String,
     pub agent: Option<String>,

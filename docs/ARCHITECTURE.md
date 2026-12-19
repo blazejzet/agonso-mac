@@ -171,6 +171,15 @@ shows that question flying from the board to the phone and the yes back.
 - Reach services by name in a browser: `http://web.studio.localhost:7780/`
   (all `*.localhost` names resolve to 127.0.0.1; the proxy routes by `Host`),
   or as a local port: `agonso forward web.studio --port 3000`.
+- HTTPS services (0.6.23): a dev server started with `--https` is an `https`
+  service (detected for session ports; an `http` expose that answers TLS is
+  kept as `https`). The proxy still serves it as `http://web.studio.localhost`
+  (a secure context in browsers) and speaks TLS to it through the tunnel
+  (`services/tls.rs`), without checking its development certificate: the
+  tunnel between the machines is what is authenticated. A plain forward
+  passes the TLS through unchanged, so apps open HTTPS session ports through
+  the proxy, where the browser sees no certificate of another machine.
+  `scripts/e2e-https.sh` checks it.
 
 ## Models
 
@@ -575,6 +584,16 @@ member phone in `vault_keys.json`.
 - **Delivery**: the Mac opens the answer and gives it to the one caller
   waiting on `GET /v1/vault/request/{id}`, once; the request is then gone. The
   secret is never written to disk in the clear on either side.
+- **Export** (0.6.23): one request (`name` `*`) carries every sealed secret
+  (`bundle`) and a marker sealed to the phones (who may answer). The phone
+  opens what it can after one Face ID and seals a single JSON answer
+  (`vault::Export`) to the request's key; the Mac checks it holds only what
+  was asked and writes a new folder of owner-only files (Mac app: Workshop →
+  Vault → Export All; CLI `agonso vault export`). Phones before 0.6.23 drop
+  such requests (the name is not a valid secret name).
+- **Plans**: in the official edition storing and asking need a paid plan of
+  the circle (the last usage status from the Worker); listing and exporting
+  do not, so secrets never get stuck.
 
 `scripts/e2e-vault.sh` checks the format against the app's own
 `VaultCrypto.swift` (built into `scripts/vault-phone`).
