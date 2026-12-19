@@ -165,6 +165,7 @@ impl Daemon {
         ApprovalsView {
             items,
             notes: self.note_approvals().await,
+            secrets: self.secret_approvals().await,
         }
     }
 

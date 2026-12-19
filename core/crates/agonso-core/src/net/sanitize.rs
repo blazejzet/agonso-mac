@@ -153,6 +153,27 @@ impl PeerStatus {
         if let Some(board) = &mut self.board {
             crate::board::sanitize_summary(board);
         }
+        if self.push.as_ref().is_some_and(|p| p.validate().is_err()) {
+            self.push = None;
+        }
+        if self
+            .vault_key
+            .as_ref()
+            .is_some_and(|k| k.validate().is_err())
+        {
+            self.vault_key = None;
+        }
+        self.vault_requests.truncate(16);
+        self.vault_requests.retain_mut(|r| {
+            r.id = clean_line(&r.id, 64);
+            r.name = clean_line(&r.name, 120);
+            r.reason = clean_line(&r.reason, 300);
+            r.agent = r.agent.as_deref().map(|a| clean_line(a, 40));
+            crate::vault::check_name(&r.name).is_ok()
+                && r.reply_key.validate().is_ok()
+                && r.sealed.recipients.len() <= 16
+                && r.sealed.content.len() <= 2 * crate::vault::MAX_SECRET_BYTES
+        });
     }
 }
 
@@ -162,8 +183,7 @@ pub fn sanitize_activity(activity: &mut crate::agents::activity::MachineActivity
         .sessions
         .truncate(crate::agents::activity::MAX_SESSIONS);
     activity.sessions.retain_mut(|s| {
-        if s.id.len() > 128 || !s.id.chars().all(|c| c.is_ascii_graphic()) || !is_token(&s.agent)
-        {
+        if s.id.len() > 128 || !s.id.chars().all(|c| c.is_ascii_graphic()) || !is_token(&s.agent) {
             return false;
         }
         s.origin = clean_line(&s.origin, 32);

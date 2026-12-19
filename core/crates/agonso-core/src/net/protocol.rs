@@ -124,6 +124,14 @@ pub enum Request {
     /// Approve (or decline) a note on your board for your agent (only from
     /// machines you accept approvals from). → [`Response::Note`]
     BoardApprove { id: String, approve: bool },
+    /// Answer your request for a secret: approved with the secret sealed to
+    /// its one-time key, or declined (only from a phone that can open it). → `Ok`
+    VaultAnswer {
+        id: String,
+        approve: bool,
+        #[serde(default)]
+        sealed: Option<crate::vault::Sealed>,
+    },
 }
 
 impl Request {
@@ -167,8 +175,12 @@ pub enum Response {
     Peek(crate::control::types::SessionPeek),
     // Named fields: a note has a `kind` of its own, which would clash with
     // this enum's tag.
-    Note { note: Box<crate::board::Note> },
-    Notes { notes: Vec<crate::board::Note> },
+    Note {
+        note: Box<crate::board::Note>,
+    },
+    Notes {
+        notes: Vec<crate::board::Note>,
+    },
 }
 
 /// Where a machine's VS Code web server is (see `daemon::vscode`).
@@ -259,6 +271,35 @@ pub struct PeerStatus {
     /// Agent work goes to the peer only as notes on its board.
     #[serde(default)]
     pub board_only: bool,
+    /// Where the peer (a phone) receives push notifications; members only.
+    /// See [`crate::push`].
+    #[serde(default)]
+    pub push: Option<crate::push::PushTarget>,
+    /// The peer's (a phone's) public vault key; see [`crate::vault`].
+    #[serde(default)]
+    pub vault_key: Option<crate::vault::VaultKey>,
+    /// The peer's requests for secrets that the requester can open.
+    #[serde(default)]
+    pub vault_requests: Vec<VaultRequestInfo>,
+}
+
+/// A machine asks for a secret from the vault (see [`crate::vault`]).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VaultRequestInfo {
+    pub id: String,
+    /// The secret's name.
+    pub name: String,
+    /// Why it is needed, in the asking agent's words.
+    pub reason: String,
+    /// The agent asking (`claude-code`, …), if known.
+    #[serde(default)]
+    pub agent: Option<String>,
+    pub created_at: u64,
+    pub expires_at: u64,
+    /// Seal the answer to this one-time key, with the request id as its name.
+    pub reply_key: crate::vault::VaultKey,
+    /// The stored secret, for the phone to open.
+    pub sealed: crate::vault::Sealed,
 }
 
 fn default_kind() -> String {
@@ -344,6 +385,9 @@ mod tests {
             isolation: None,
             board: None,
             board_only: false,
+            push: None,
+            vault_key: None,
+            vault_requests: vec![],
         };
         let json = serde_json::to_vec(&Response::Status(Box::new(status))).unwrap();
         let back: Response = serde_json::from_slice(&json).unwrap();
@@ -378,11 +422,17 @@ mod tests {
             updated_at: 2,
             approved_by: None,
         };
-        let response = Response::Notes { notes: vec![note.clone()] };
-        let back: Response = serde_json::from_slice(&serde_json::to_vec(&response).unwrap()).unwrap();
+        let response = Response::Notes {
+            notes: vec![note.clone()],
+        };
+        let back: Response =
+            serde_json::from_slice(&serde_json::to_vec(&response).unwrap()).unwrap();
         assert!(matches!(back, Response::Notes { notes } if notes == vec![note.clone()]));
-        let response = Response::Note { note: Box::new(note) };
-        let back: Response = serde_json::from_slice(&serde_json::to_vec(&response).unwrap()).unwrap();
+        let response = Response::Note {
+            note: Box::new(note),
+        };
+        let back: Response =
+            serde_json::from_slice(&serde_json::to_vec(&response).unwrap()).unwrap();
         assert!(matches!(back, Response::Note { note } if note.kind == NoteKind::Task));
     }
 }

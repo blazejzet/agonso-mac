@@ -184,6 +184,20 @@ enum Command {
         #[arg(long)]
         off: bool,
     },
+    /// Push notifications to your phones when something here waits for you
+    /// (an agent's question, an approval): `agonso push` shows the phones,
+    /// `agonso push test` sends a test notification.
+    Push {
+        #[command(subcommand)]
+        command: Option<PushCommand>,
+    },
+    /// Secrets sealed to your phone's key, kept in the workshop:
+    /// `agonso vault` lists them, `agonso vault put NAME --file key.p8`
+    /// seals one, `agonso vault get NAME --reason "…"` asks your phone for it.
+    Vault {
+        #[command(subcommand)]
+        command: Option<VaultCommand>,
+    },
     /// API keys and tokens for agents in containers, kept in this Mac's
     /// Keychain: `agonso credentials set CLAUDE_CODE_OAUTH_TOKEN` (value from
     /// `claude setup-token`), then `agonso agent start claude-code --runtime container`.
@@ -647,7 +661,11 @@ async fn run(cli: Cli) -> Result<()> {
                 #[cfg(target_os = "linux")]
                 {
                     let lingering = std::env::var("USER")
-                        .map(|u| std::path::Path::new("/var/lib/systemd/linger").join(u).exists())
+                        .map(|u| {
+                            std::path::Path::new("/var/lib/systemd/linger")
+                                .join(u)
+                                .exists()
+                        })
                         .unwrap_or(false);
                     if !lingering {
                         println!(
@@ -935,10 +953,14 @@ async fn run(cli: Cli) -> Result<()> {
             out.value(&reply, || output::activity(&view))?;
         }
         Command::Board { command } => {
-            board(&client, &out, command.unwrap_or(BoardCommand::Show {
-                machine: None,
-                thread: None,
-            }))
+            board(
+                &client,
+                &out,
+                command.unwrap_or(BoardCommand::Show {
+                    machine: None,
+                    thread: None,
+                }),
+            )
             .await?
         }
         Command::Isolate { machine, off } => {
@@ -966,10 +988,30 @@ async fn run(cli: Cli) -> Result<()> {
                         .iter()
                         .map(|m| format!("{} ({})", m.name, m.slug))
                         .collect();
-                    format!("Isolated (reached only through their board): {}", names.join(", "))
+                    format!(
+                        "Isolated (reached only through their board): {}",
+                        names.join(", ")
+                    )
                 }
             })?;
         }
+        Command::Vault { command } => vault(&client, &out, command).await?,
+        Command::Push { command } => match command {
+            Some(PushCommand::Test) => {
+                let result: PushTestResult = client.post("/v1/push/test", &json!({})).await?;
+                out.value(&result, || {
+                    format!(
+                        "Sent a test notification to {} phone{}.",
+                        result.sent,
+                        if result.sent == 1 { "" } else { "s" }
+                    )
+                })?;
+            }
+            None => {
+                let view: PushView = client.get("/v1/push").await?;
+                out.value(&view, || push_text(&view))?;
+            }
+        },
         Command::Agents => {
             let view: AgentsView = client.get("/v1/agents").await?;
             out.agents(&view)?;
@@ -978,36 +1020,37 @@ async fn run(cli: Cli) -> Result<()> {
         Command::External { command } => {
             external(&client, &out, command.unwrap_or(ExternalCommand::List)).await?
         }
-        Command::Models { command } => match command.unwrap_or(ModelsCommand::List) {
-            ModelsCommand::List => {
-                let view: ModelsView = client.get("/v1/models").await?;
-                out.models(&view)?;
-            }
-            ModelsCommand::Share { server, to } => {
-                let service: agonso_core::services::ServiceInfo = client
-                    .post("/v1/models/share", &ShareModelRequest { server, allow: to })
-                    .await?;
-                println!(
-                    "sharing {} (port {}) with the circle as '{}'",
-                    service.description.unwrap_or_default(),
-                    service.port,
-                    service.name
-                );
-            }
-            ModelsCommand::Unshare { server } => {
-                let _: Value = client
-                    .delete(&format!("/v1/models/share/{}", urlencode(&server)))
-                    .await?;
-                println!("stopped sharing {server}");
-            }
-            ModelsCommand::Register { server } => {
-                let access: agonso_core::models::ServerAccess = client
-                    .post(
-                        &format!("/v1/models/register/{}", urlencode(&server)),
-                        &serde_json::json!({}),
-                    )
-                    .await?;
-                out.value(&access, || match access.state.as_str() {
+        Command::Models { command } => {
+            match command.unwrap_or(ModelsCommand::List) {
+                ModelsCommand::List => {
+                    let view: ModelsView = client.get("/v1/models").await?;
+                    out.models(&view)?;
+                }
+                ModelsCommand::Share { server, to } => {
+                    let service: agonso_core::services::ServiceInfo = client
+                        .post("/v1/models/share", &ShareModelRequest { server, allow: to })
+                        .await?;
+                    println!(
+                        "sharing {} (port {}) with the circle as '{}'",
+                        service.description.unwrap_or_default(),
+                        service.port,
+                        service.name
+                    );
+                }
+                ModelsCommand::Unshare { server } => {
+                    let _: Value = client
+                        .delete(&format!("/v1/models/share/{}", urlencode(&server)))
+                        .await?;
+                    println!("stopped sharing {server}");
+                }
+                ModelsCommand::Register { server } => {
+                    let access: agonso_core::models::ServerAccess = client
+                        .post(
+                            &format!("/v1/models/register/{}", urlencode(&server)),
+                            &serde_json::json!({}),
+                        )
+                        .await?;
+                    out.value(&access, || match access.state.as_str() {
                     "approved" => format!("Agonso already has a key for {server}."),
                     "pending" => format!(
                         "Asked {server} for access. Approve \"Agonso\" in the DeepFellow Local MLX menu bar app (Apps & Keys)."
@@ -1017,47 +1060,48 @@ async fn run(cli: Cli) -> Result<()> {
                         access.message.as_deref().map(|m| format!(" ({m})")).unwrap_or_default()
                     ),
                 })?;
-            }
-            ModelsCommand::Key { server, key, clear } => {
-                let key = if clear {
-                    None
-                } else {
-                    match key {
-                        Some(key) => Some(key),
-                        None => {
-                            if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-                                eprint!("API key for {server}: ");
+                }
+                ModelsCommand::Key { server, key, clear } => {
+                    let key = if clear {
+                        None
+                    } else {
+                        match key {
+                            Some(key) => Some(key),
+                            None => {
+                                if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                                    eprint!("API key for {server}: ");
+                                }
+                                let mut line = String::new();
+                                std::io::stdin().read_line(&mut line)?;
+                                Some(line.trim().to_string()).filter(|k| !k.is_empty())
                             }
-                            let mut line = String::new();
-                            std::io::stdin().read_line(&mut line)?;
-                            Some(line.trim().to_string()).filter(|k| !k.is_empty())
                         }
-                    }
-                };
-                let given = key.is_some();
-                let access: agonso_core::models::ServerAccess = client
-                    .post(
-                        &format!("/v1/models/key/{}", urlencode(&server)),
-                        &serde_json::json!({ "key": key }),
-                    )
-                    .await?;
-                out.value(&access, || {
+                    };
+                    let given = key.is_some();
+                    let access: agonso_core::models::ServerAccess = client
+                        .post(
+                            &format!("/v1/models/key/{}", urlencode(&server)),
+                            &serde_json::json!({ "key": key }),
+                        )
+                        .await?;
+                    out.value(&access, || {
                     if given {
                         format!("Agonso uses this key for {server} on this machine; it is not shared.")
                     } else {
                         format!("Dropped the key for {server}.")
                     }
                 })?;
+                }
+                ModelsCommand::Forget { server } => {
+                    let _: agonso_core::models::ServerAccess = client
+                        .delete(&format!("/v1/models/register/{}", urlencode(&server)))
+                        .await?;
+                    println!(
+                        "Forgot Agonso's key for {server}. Remove \"Agonso\" under Apps & Keys in the server too; `agonso models register {server}` asks again."
+                    );
+                }
             }
-            ModelsCommand::Forget { server } => {
-                let _: agonso_core::models::ServerAccess = client
-                    .delete(&format!("/v1/models/register/{}", urlencode(&server)))
-                    .await?;
-                println!(
-                    "Forgot Agonso's key for {server}. Remove \"Agonso\" under Apps & Keys in the server too; `agonso models register {server}` asks again."
-                );
-            }
-        },
+        }
         Command::Discover => {
             let candidates: Vec<agonso_core::services::ServiceInfo> =
                 client.get("/v1/services/candidates").await?;
@@ -1248,7 +1292,10 @@ async fn run(cli: Cli) -> Result<()> {
                                 "" | "off" | "none" | "null" => Value::Null,
                                 name => Value::String(name.to_string()),
                             };
-                            patch.other = Some(serde_json::Map::from_iter([("board_agent".to_string(), agent)]));
+                            patch.other = Some(serde_json::Map::from_iter([(
+                                "board_agent".to_string(),
+                                agent,
+                            )]));
                         }
                         "remote-approvers" | "remote_approvers" => {
                             patch.remote_approvers = Some(
@@ -2419,8 +2466,16 @@ async fn board(client: &ControlClient, out: &output::Output, command: BoardComma
         format!(
             "Board of {}{}\n{}",
             view.machine.name,
-            if view.machine.isolated { " (isolated)" } else { "" },
-            if notes.is_empty() { "No notes.".to_string() } else { notes.trim_end().to_string() }
+            if view.machine.isolated {
+                " (isolated)"
+            } else {
+                ""
+            },
+            if notes.is_empty() {
+                "No notes.".to_string()
+            } else {
+                notes.trim_end().to_string()
+            }
         )
     };
     match command {
@@ -2461,7 +2516,9 @@ async fn board(client: &ControlClient, out: &output::Output, command: BoardComma
                     },
                 )
                 .await?;
-            out.value(&note, || format!("Left note {} on {machine}'s board.", note.id))?;
+            out.value(&note, || {
+                format!("Left note {} on {machine}'s board.", note.id)
+            })?;
         }
         BoardCommand::Reply { machine, id, text } => {
             let note: Note = client
@@ -2476,7 +2533,9 @@ async fn board(client: &ControlClient, out: &output::Output, command: BoardComma
                     },
                 )
                 .await?;
-            out.value(&note, || format!("Answered {id} on {machine}'s board ({}).", note.id))?;
+            out.value(&note, || {
+                format!("Answered {id} on {machine}'s board ({}).", note.id)
+            })?;
         }
         BoardCommand::Mark { id, state } => {
             let state = match state.as_str() {
@@ -2488,9 +2547,19 @@ async fn board(client: &ControlClient, out: &output::Output, command: BoardComma
             let note: Note = client
                 .post("/v1/board/mark", &BoardMarkRequest { id, state })
                 .await?;
-            out.value(&note, || format!("{} is {}.", note.id, json!(note.state).as_str().unwrap_or("?")))?;
+            out.value(&note, || {
+                format!(
+                    "{} is {}.",
+                    note.id,
+                    json!(note.state).as_str().unwrap_or("?")
+                )
+            })?;
         }
-        BoardCommand::Approve { machine, id, decline } => {
+        BoardCommand::Approve {
+            machine,
+            id,
+            decline,
+        } => {
             let note: Note = client
                 .post(
                     "/v1/board/approve",
@@ -2505,7 +2574,10 @@ async fn board(client: &ControlClient, out: &output::Output, command: BoardComma
                 if decline {
                     format!("Declined {} on {machine}'s board.", note.id)
                 } else {
-                    format!("Approved {}: the board's agent on {machine} starts on it.", note.id)
+                    format!(
+                        "Approved {}: the board's agent on {machine} starts on it.",
+                        note.id
+                    )
                 }
             })?;
         }
@@ -2539,3 +2611,169 @@ async fn board(client: &ControlClient, out: &output::Output, command: BoardComma
     Ok(())
 }
 
+#[derive(Subcommand)]
+enum PushCommand {
+    /// Send a test notification to every phone now.
+    Test,
+}
+
+fn push_text(view: &PushView) -> String {
+    let mut lines = Vec::new();
+    match (&view.url, view.sends) {
+        (Some(url), true) => lines.push(format!(
+            "Pushes what waits here to your phones through {url}."
+        )),
+        (Some(_), false) => {
+            lines.push("Push notifications are off on this machine (push_notifications).".into())
+        }
+        (None, _) => lines.push("No push service is set (push_url).".into()),
+    }
+    if let Some(device) = &view.device {
+        lines.push(format!("This device receives pushes (app {}).", device.app));
+    }
+    if view.phones.is_empty() {
+        if view.sends {
+            lines.push("No phone has turned on notifications in Agonso yet.".into());
+        }
+    } else {
+        for phone in &view.phones {
+            let approvals = if phone.approvals {
+                ", approvals too"
+            } else {
+                ""
+            };
+            lines.push(format!(
+                "  {}  {} ({}{approvals})",
+                phone.name, phone.state, phone.app
+            ));
+        }
+    }
+    if let Some(error) = &view.last_error {
+        lines.push(format!("Last problem: {error}"));
+    }
+    lines.join("\n")
+}
+
+#[derive(Subcommand)]
+enum VaultCommand {
+    /// Seal a secret for your phones (from --file, or standard input).
+    Put {
+        name: String,
+        #[arg(long)]
+        file: Option<std::path::PathBuf>,
+        /// What it is (not secret; shown on the phone).
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Ask your phone for a secret; prints it once you approve there.
+    Get {
+        name: String,
+        /// Why it is needed (shown on the phone).
+        #[arg(long)]
+        reason: String,
+        /// Give up after this many seconds.
+        #[arg(long, default_value_t = 300)]
+        wait: u64,
+    },
+}
+
+async fn vault(
+    client: &agonso_core::control::client::ControlClient,
+    out: &output::Output,
+    command: Option<VaultCommand>,
+) -> Result<()> {
+    use base64::Engine;
+    match command {
+        None => {
+            let view: VaultView = client.get("/v1/vault").await?;
+            out.value(&view, || {
+                let mut lines = Vec::new();
+                if view.phones.is_empty() {
+                    lines.push(
+                        "No phone has a vault key yet: open Agonso on your iPhone.".to_string(),
+                    );
+                } else {
+                    let names: Vec<_> = view.phones.iter().map(|p| p.name.clone()).collect();
+                    lines.push(format!("New secrets open on: {}", names.join(", ")));
+                }
+                if view.secrets.is_empty() {
+                    lines.push("The vault is empty.".into());
+                }
+                for s in &view.secrets {
+                    lines.push(format!(
+                        "  {}{}  (opens on: {})",
+                        s.name,
+                        s.note
+                            .as_deref()
+                            .map(|n| format!(" — {n}"))
+                            .unwrap_or_default(),
+                        s.readable_by.join(", ")
+                    ));
+                }
+                for r in &view.requests {
+                    lines.push(format!("  request {} for {}: {}", r.id, r.name, r.state));
+                }
+                lines.join("\n")
+            })?;
+        }
+        Some(VaultCommand::Put { name, file, note }) => {
+            let bytes = match file {
+                Some(path) => {
+                    std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?
+                }
+                None => {
+                    let mut bytes = Vec::new();
+                    std::io::Read::read_to_end(&mut std::io::stdin(), &mut bytes)?;
+                    bytes
+                }
+            };
+            let request = VaultPutRequest {
+                name,
+                value: None,
+                value_b64: Some(base64::engine::general_purpose::STANDARD.encode(&bytes)),
+                note,
+            };
+            let secret: VaultSecretView = client.post("/v1/vault/put", &request).await?;
+            out.value(&secret, || {
+                format!(
+                    "Sealed \"{}\"; it opens only on: {}.",
+                    secret.name,
+                    secret.readable_by.join(", ")
+                )
+            })?;
+        }
+        Some(VaultCommand::Get { name, reason, wait }) => {
+            let request = VaultAskRequest {
+                name,
+                reason,
+                agent: Some("terminal".into()),
+            };
+            let mut state: VaultRequestState = client.post("/v1/vault/request", &request).await?;
+            eprintln!("Approve it on your phone (Agonso → Approvals)…");
+            let deadline = std::time::Instant::now() + Duration::from_secs(wait);
+            while state.state == "waiting" && std::time::Instant::now() < deadline {
+                state = client
+                    .get(&format!("/v1/vault/request/{}?wait=30", state.id))
+                    .await?;
+            }
+            match state.state.as_str() {
+                "answered" => {
+                    let bytes = match (state.value, state.value_b64) {
+                        (Some(text), _) => text.into_bytes(),
+                        (None, Some(b64)) => {
+                            base64::engine::general_purpose::STANDARD.decode(b64)?
+                        }
+                        _ => Vec::new(),
+                    };
+                    std::io::stdout().write_all(&bytes)?;
+                }
+                "declined" => bail!(
+                    "{} declined",
+                    state.by.unwrap_or_else(|| "your phone".into())
+                ),
+                _ => bail!("no answer in {wait} s (request {})", state.id),
+            }
+        }
+    }
+    Ok(())
+}

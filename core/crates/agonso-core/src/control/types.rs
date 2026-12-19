@@ -688,6 +688,20 @@ pub struct ApprovalsView {
     /// Notes waiting for approval before a machine's agent starts on them.
     #[serde(default)]
     pub notes: Vec<NoteApprovalItem>,
+    /// Requests of the circle's machines for secrets this phone may open.
+    #[serde(default)]
+    pub secrets: Vec<SecretApprovalItem>,
+}
+
+/// A machine asks for a secret from the vault (`ApprovalsView.secrets`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SecretApprovalItem {
+    /// The machine whose agent asks.
+    pub machine: MachineView,
+    #[serde(flatten)]
+    pub info: crate::net::VaultRequestInfo,
+    /// This phone holds a key that opens it.
+    pub can_approve: bool,
 }
 
 /// A note on a machine's board that waits for approval (`board_ask_first`).
@@ -1002,4 +1016,185 @@ pub struct UsageView {
 pub struct AppStoreLicenseRequest {
     /// StoreKit 2 `Transaction.jwsRepresentation`.
     pub signed_transaction: String,
+}
+
+/// Push notifications (`GET /v1/push`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PushView {
+    /// This machine pushes what waits here to the circle's phones.
+    pub sends: bool,
+    /// The push service.
+    pub url: Option<String>,
+    /// Where this machine (a phone) receives pushes, if it said.
+    pub device: Option<crate::push::PushTarget>,
+    /// Phones this machine pushes to.
+    pub phones: Vec<PushPhoneView>,
+    pub last_error: Option<String>,
+    pub last_error_at: Option<u64>,
+    pub last_sent_at: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PushPhoneView {
+    pub machine: String,
+    pub name: String,
+    /// Push app: `agonso` (App Store, TestFlight) or `agonso-dev` (debug builds).
+    pub app: String,
+    /// `subscribed`, `pending` (not added to the push service yet) or
+    /// `invalid` (the service dropped its address; it needs a new one).
+    pub state: String,
+    /// It hears about approvals here too.
+    pub approvals: bool,
+}
+
+/// `POST /v1/push/device`: where this device receives pushes; no `token` clears it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PushDeviceRequest {
+    #[serde(default)]
+    pub app: Option<String>,
+    #[serde(default)]
+    pub token: Option<String>,
+}
+
+/// `POST /v1/push/test`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PushTestResult {
+    pub sent: usize,
+}
+
+/// The vault (`GET /v1/vault`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VaultView {
+    /// This machine's (a phone's) key id, if it has one.
+    pub own_key_id: Option<String>,
+    /// Phones whose keys new secrets are sealed to.
+    pub phones: Vec<VaultPhoneView>,
+    pub secrets: Vec<VaultSecretView>,
+    /// This machine's requests.
+    pub requests: Vec<VaultRequestView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VaultPhoneView {
+    pub machine: String,
+    pub name: String,
+    pub key_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VaultSecretView {
+    pub name: String,
+    pub note: Option<String>,
+    pub created_at: u64,
+    pub created_by: Option<String>,
+    /// Phones that can open it.
+    pub readable_by: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VaultRequestView {
+    pub id: String,
+    pub name: String,
+    pub reason: String,
+    pub agent: Option<String>,
+    pub created_at: u64,
+    pub expires_at: u64,
+    pub state: String,
+}
+
+/// `POST /v1/vault/put`: `value` (text) or `value_b64` (bytes).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VaultPutRequest {
+    pub name: String,
+    #[serde(default)]
+    pub value: Option<String>,
+    #[serde(default)]
+    pub value_b64: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// `POST /v1/vault/request`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VaultAskRequest {
+    pub name: String,
+    pub reason: String,
+    #[serde(default)]
+    pub agent: Option<String>,
+}
+
+/// A request for a secret, as its caller sees it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VaultRequestState {
+    pub id: String,
+    pub name: String,
+    /// `waiting`, `answered` or `declined`.
+    pub state: String,
+    pub expires_at: u64,
+    /// The secret as text, when answered and it is UTF-8.
+    #[serde(default)]
+    pub value: Option<String>,
+    /// The secret as base64, when answered and it is not UTF-8.
+    #[serde(default)]
+    pub value_b64: Option<String>,
+    /// The phone that answered.
+    #[serde(default)]
+    pub by: Option<String>,
+}
+
+impl VaultRequestState {
+    pub fn waiting(info: &crate::net::VaultRequestInfo) -> Self {
+        Self {
+            id: info.id.clone(),
+            name: info.name.clone(),
+            state: "waiting".into(),
+            expires_at: info.expires_at,
+            value: None,
+            value_b64: None,
+            by: None,
+        }
+    }
+
+    pub fn declined(info: &crate::net::VaultRequestInfo, by: String) -> Self {
+        Self {
+            state: "declined".into(),
+            by: Some(by),
+            ..Self::waiting(info)
+        }
+    }
+
+    pub fn answered(info: &crate::net::VaultRequestInfo, value: Vec<u8>, by: String) -> Self {
+        use base64::Engine;
+        let (text, b64) = match String::from_utf8(value) {
+            Ok(text) => (Some(text), None),
+            Err(err) => (
+                None,
+                Some(base64::engine::general_purpose::STANDARD.encode(err.into_bytes())),
+            ),
+        };
+        Self {
+            state: "answered".into(),
+            by: Some(by),
+            value: text,
+            value_b64: b64,
+            ..Self::waiting(info)
+        }
+    }
+}
+
+/// `POST /v1/vault/answer` (phone app).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VaultAnswerRequest {
+    pub machine: String,
+    pub id: String,
+    pub approve: bool,
+    #[serde(default)]
+    pub sealed: Option<crate::vault::Sealed>,
+}
+
+/// `POST /v1/vault/key` (phone app): its public key; none clears it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VaultKeyRequest {
+    #[serde(default)]
+    pub public_key: Option<String>,
 }

@@ -222,3 +222,40 @@ for the Agonso extension for VS Code (integration `vscode-extension`):
 
 Change it with `PATCH /v1/config {"vscode_extension_auto": true|false}`; back
 to `null` with `{"other": {"vscode_extension_auto": null}}`.
+
+## Push notifications (0.6.22)
+
+Macs tell the circle's phones by push when something waits for the user: a
+session waiting for an answer, a workshop file or board note to approve, a
+request for a secret. Each Mac pushes only its own items, through the push
+service (`push_url`, default `https://notify.example.com`, Simplito Notify),
+which holds the Apple key. See core `push.rs`.
+
+| Route | Purpose |
+|---|---|
+| `GET /v1/push` | `{sends, url, device, phones: [{machine, name, app, state, approvals}], last_error, last_sent_at}` |
+| `POST /v1/push/device` | phone app: `{app: "agonso" \| "agonso-dev", token: "<APNs hex>"}`; without `token`, clears it |
+| `POST /v1/push/test` | send a test push to every phone → `{sent}` |
+
+Settings: `push_notifications` (default on), `push_url` (asks on screen when changed).
+A push carries the agent's, machine's and project folder's names only; its
+`data` is `{kind: session|approval|note|secret|test, machine, session?, id}`.
+
+## Vault (0.6.22)
+
+Secrets sealed to the phones' Secure Enclave keys, kept in the workshop
+(`vault/<name>.json`). A secret reaches one caller, once, after the user
+approves on a phone. See core `vault.rs`.
+
+| Route | Purpose |
+|---|---|
+| `GET /v1/vault` | `{own_key_id, phones, secrets: [{name, note, created_at, created_by, readable_by}], requests}` |
+| `POST /v1/vault/put` | `{name, value \| value_b64, note?}`: seal to every phone's key |
+| `POST /v1/vault/request` | `{name, reason, agent?}` → `{id, state: "waiting", expires_at}` (10 minutes) |
+| `GET /v1/vault/request/{id}?wait=60` | `{state: waiting \| answered \| declined, value \| value_b64, by}`; an answer is given once |
+| `POST /v1/vault/key` | phone app: `{public_key: "<base64 X9.63 P-256>"}` |
+| `POST /v1/vault/answer` | phone app: `{machine, id, approve, sealed?}` (sealed to the request's `reply_key`, named by its id) |
+
+`GET /v1/approvals` lists requests the phone can answer as `secrets`.
+CLI: `agonso vault`, `agonso vault put NAME --file F`, `agonso vault get NAME --reason R`.
+MCP: `vault_list`, `vault_put`, `vault_get`.

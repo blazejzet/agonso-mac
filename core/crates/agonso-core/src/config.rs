@@ -296,6 +296,11 @@ pub struct Config {
     /// Override the update feed URL (default
     /// `<edition feed base>/<channel>.json`, see [`crate::edition::DEFAULT_FEED_BASE`]).
     pub update_url: Option<String>,
+    /// Tell the circle's phones by push notification when something here
+    /// waits for the user (see [`crate::push`]).
+    pub push_notifications: bool,
+    /// Push service (default: the edition's, [`crate::edition::DEFAULT_PUSH_URL`]).
+    pub push_url: Option<String>,
 }
 
 impl Default for Config {
@@ -332,6 +337,8 @@ impl Default for Config {
             agent_work_via_board: false,
             board_agent: None,
             board_ask_first: true,
+            push_notifications: true,
+            push_url: None,
             board_agent_folder: None,
             gossip_interval_secs: 5,
             workshop_scan_secs: 3,
@@ -519,9 +526,16 @@ mod tests {
         let default = edition::DEFAULT_RELAY_URL.map_or(Relays::Off, Relays::Custom);
         let mut config = Config::default();
         assert_eq!(config.relays(), default);
-        assert_eq!(config.relay_problem().is_some(), edition::DEFAULT_RELAY_URL.is_none());
+        assert_eq!(
+            config.relay_problem().is_some(),
+            edition::DEFAULT_RELAY_URL.is_none()
+        );
         config.relay_url = Some("N0".into());
-        let n0 = if edition::PUBLIC_N0_RELAYS { Relays::PublicN0 } else { Relays::Off };
+        let n0 = if edition::PUBLIC_N0_RELAYS {
+            Relays::PublicN0
+        } else {
+            Relays::Off
+        };
         assert_eq!(config.relays(), n0);
         config.relay_url = Some("https://relay.example.com".into());
         assert_eq!(config.relays(), Relays::Custom("https://relay.example.com"));

@@ -6,4 +6,6 @@ pub mod sanitize;
 pub mod throttle;
 
 pub use node::Node;
-pub use protocol::{ALPN, PeerStatus, Request, Response, read_frame, write_frame};
+pub use protocol::{
+    ALPN, PeerStatus, Request, Response, VaultRequestInfo, read_frame, write_frame,
+};

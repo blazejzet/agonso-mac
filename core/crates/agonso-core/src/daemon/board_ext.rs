@@ -10,8 +10,8 @@ use tracing::{info, warn};
 use super::Daemon;
 use crate::{
     MachineId,
-    board::{NewNote, Note, NoteState, sanitize_notes},
     board::NoteKind,
+    board::{NewNote, Note, NoteState, sanitize_notes},
     control::types::{BoardPostRequest, BoardView, IsolationView, NoteApprovalItem},
     isolation::{Isolation, SignedIsolation, passes},
     net::{Request, Response},
@@ -86,7 +86,13 @@ impl Daemon {
 
     fn isolated_names(&self) -> Vec<String> {
         self.isolation()
-            .map(|i| i.isolation.machines.iter().map(|id| self.machine_name(id)).collect())
+            .map(|i| {
+                i.isolation
+                    .machines
+                    .iter()
+                    .map(|id| self.machine_name(id))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -97,7 +103,10 @@ impl Daemon {
             .map(|i| i.isolation.machines.into_iter().collect())
             .unwrap_or_default();
         let mut machines = Vec::new();
-        for id in ids.iter().filter(|id| self.is_member(id) || **id == self.id()) {
+        for id in ids
+            .iter()
+            .filter(|id| self.is_member(id) || **id == self.id())
+        {
             machines.push(self.machine_view(id).await);
         }
         IsolationView { machines }
@@ -245,10 +254,12 @@ impl Daemon {
             return Ok(note);
         }
         self.check_reachable(&id)?;
-        let response =
-            tokio::time::timeout(PEER_TIMEOUT, self.node.request(id, &Request::BoardPost { note }))
-                .await
-                .map_err(|_| anyhow!("{} did not answer in time", self.machine_name(&id)))??;
+        let response = tokio::time::timeout(
+            PEER_TIMEOUT,
+            self.node.request(id, &Request::BoardPost { note }),
+        )
+        .await
+        .map_err(|_| anyhow!("{} did not answer in time", self.machine_name(&id)))??;
         match response.into_result()? {
             Response::Note { note } => {
                 let mut notes = vec![*note];
@@ -264,7 +275,10 @@ impl Daemon {
     /// Change where a note on this machine's board stands.
     pub fn board_mark(&self, id: &str, state: NoteState) -> Result<Note> {
         // Only the board's agent loop puts a note up for approval.
-        ensure!(state != NoteState::Asking, "a note waits for approval only when the board's agent asks for it");
+        ensure!(
+            state != NoteState::Asking,
+            "a note waits for approval only when the board's agent asks for it"
+        );
         let note = self.board.mark(id, state, now_secs())?;
         self.board_changed.notify_waiters();
         Ok(note)
@@ -299,7 +313,12 @@ impl Daemon {
 
     /// Approve or decline a note on `machine`'s board (confirmed on screen
     /// by the caller, as approving a script is).
-    pub async fn board_approve(&self, machine: Option<&str>, id: &str, approve: bool) -> Result<Note> {
+    pub async fn board_approve(
+        &self,
+        machine: Option<&str>,
+        id: &str,
+        approve: bool,
+    ) -> Result<Note> {
         let target = self.resolve_machine(machine.unwrap_or("self"))?;
         if target == self.id() {
             let note = self.board.approve(id, self.id(), approve, now_secs())?;
@@ -325,8 +344,25 @@ impl Daemon {
     pub(super) async fn note_approvals(&self) -> Vec<NoteApprovalItem> {
         let mut items = Vec::new();
         let me = self.id();
-        for note in self.board.list(0, None).into_iter().filter(|n| n.state == NoteState::Asking) {
-            items.push(self.note_item(me, &note.id, note.kind, note.author, note.agent, note.text, note.created_at, true).await);
+        for note in self
+            .board
+            .list(0, None)
+            .into_iter()
+            .filter(|n| n.state == NoteState::Asking)
+        {
+            items.push(
+                self.note_item(
+                    me,
+                    &note.id,
+                    note.kind,
+                    note.author,
+                    note.agent,
+                    note.text,
+                    note.created_at,
+                    true,
+                )
+                .await,
+            );
         }
         let peers: Vec<(MachineId, crate::net::PeerStatus)> = self
             .peers
@@ -344,17 +380,34 @@ impl Daemon {
                     since: 0,
                     thread: Some(meta.id.clone()),
                 };
-                let text = match tokio::time::timeout(Duration::from_secs(4), self.node.request(peer, &request)).await {
+                let text = match tokio::time::timeout(
+                    Duration::from_secs(4),
+                    self.node.request(peer, &request),
+                )
+                .await
+                {
                     Ok(Ok(Response::Notes { mut notes })) => {
                         sanitize_notes(&mut notes);
-                        notes.into_iter().find(|n| n.id == meta.id).map(|n| n.text).unwrap_or_default()
+                        notes
+                            .into_iter()
+                            .find(|n| n.id == meta.id)
+                            .map(|n| n.text)
+                            .unwrap_or_default()
                     }
                     _ => String::new(),
                 };
                 items.push(
-                    self.note_item(peer, &meta.id, meta.kind, meta.author, meta.agent.clone(), text, meta.created_at,
-                                   status.accepts_approvals_from_you)
-                        .await,
+                    self.note_item(
+                        peer,
+                        &meta.id,
+                        meta.kind,
+                        meta.author,
+                        meta.agent.clone(),
+                        text,
+                        meta.created_at,
+                        status.accepts_approvals_from_you,
+                    )
+                    .await,
                 );
             }
         }
@@ -386,7 +439,7 @@ impl Daemon {
         }
     }
 
-    fn check_reachable(&self, id: &MachineId) -> Result<()> {
+    pub(super) fn check_reachable(&self, id: &MachineId) -> Result<()> {
         ensure!(
             self.is_member(id),
             "{} is not in this circle",
@@ -404,6 +457,10 @@ trait IfEmpty {
 
 impl IfEmpty for String {
     fn if_empty(self, other: &str) -> String {
-        if self.is_empty() { other.to_string() } else { self }
+        if self.is_empty() {
+            other.to_string()
+        } else {
+            self
+        }
     }
 }

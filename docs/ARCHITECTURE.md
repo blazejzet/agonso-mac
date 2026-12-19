@@ -534,6 +534,51 @@ configured with the mirror still tries the main one):
 
 The public edition has no mirrors.
 
+## Push notifications
+
+A phone gives its daemon its APNs token (`POST /v1/push/device`, only while
+notifications are allowed) and sends it with its status to the members
+(`PeerStatus.push`, also across an isolation fence, so a board's question
+reaches the phone). Each Mac pushes only what waits on it (module `push`,
+`daemon/push_ext.rs`): sessions in the `waiting` state (from the activity
+summary), workshop files and board notes to approve (to phones that may
+approve here), requests for secrets (to phones that can open them). Every
+item is pushed once; one gone for a minute counts as new when it returns.
+
+The push service is Simplito Notify at notify.example.com (on the relay server,
+next to the mirror; `edition::DEFAULT_PUSH_URL`, none in the public edition). It
+holds the Apple key. Every Mac registers as an instance of the push app
+(`agonso`, or `agonso-dev` for debug builds with sandbox tokens), keeps the
+secret in `push.json` (0600), and adds each phone as a subscription (user
+reference = the phone's machine id). Pushes carry names only (agent, machine,
+project folder) and `data` for the app to open the right screen. The phone
+skips its own local notification for items a Mac of 0.6.22+ pushes while the
+app is in the background, and hides pushes while it is open.
+
+## Vault
+
+Secrets sealed to keys that stay on the user's phones (module `vault`,
+`daemon/vault_ext.rs`, the app's `Vault/`). A phone makes a P-256 key in its
+Secure Enclave (each use needs Face ID or the passcode) and sends the public
+half with its status (`PeerStatus.vault_key`); Macs keep the last key of each
+member phone in `vault_keys.json`.
+
+- **Sealing**: random content key, AES-256-GCM with the name as associated
+  data; per phone, the content key wrapped under HKDF-SHA256 of an ECDH with a
+  fresh ephemeral key. The file goes to the workshop as `vault/<name>.json`
+  (data, so no approval; it syncs everywhere and opens nowhere).
+- **Asking**: `vault_get` makes a request with a one-time key (in memory, 10
+  minutes) and shows it in its status to the phones that can open it
+  (`PeerStatus.vault_requests`), and pushes it. The phone lists it among its
+  approvals; on "Share once" it opens the secret (Face ID) and seals it again
+  to the request's key, named by the request id (`Request::VaultAnswer`).
+- **Delivery**: the Mac opens the answer and gives it to the one caller
+  waiting on `GET /v1/vault/request/{id}`, once; the request is then gone. The
+  secret is never written to disk in the clear on either side.
+
+`scripts/e2e-vault.sh` checks the format against the app's own
+`VaultCrypto.swift` (built into `scripts/vault-phone`).
+
 ## Linux
 
 The daemon and CLI build for Linux (arm64 and x86_64, glibc 2.28 or newer)

@@ -42,8 +42,9 @@ pub const INSTRUCTIONS: &str = "Agonso links the user's Macs into a circle, peer
 - Agent sessions: `sessions_list` shows every agent session on every machine (also ones started outside Agonso, e.g. in VS Code), `session_peek` reads one. `session_start` starts a new session of any agent (claude-code, codex, opencode, stewart, …) on another machine with a task, without asking the user; on a machine that takes agent work only through its board it leaves the task on that board instead, and that machine's agent starts on it once the user approves it on their phone. Only the user steers running sessions (`agonso console`).\n\
 - Shell on another machine: `ssh <machine slug>.agonso` (also scp, rsync, git) works without a password for machines that share SSH (keys are exchanged by Agonso); `agonso ssh` lists them.\n\
 - AI models of every machine are available through the OpenAI-compatible gateway (`models_list`).\n\
-- The workshop is a shared folder of reusable scripts and notes synced to every machine: check `workshop_list` before writing a new helper, and save reusable tools there. Never store secrets in it. Every version is kept on every machine: version N of `tools/x.sh` is `.versions/tools/x@vN.sh` in the workshop, so pin a version when you depend on its behavior.\n\
+- The workshop is a shared folder of reusable scripts and notes synced to every machine: check `workshop_list` before writing a new helper, and save reusable tools there. Never store secrets in it as plain files: use the vault. Every version is kept on every machine: version N of `tools/x.sh` is `.versions/tools/x@vN.sh` in the workshop, so pin a version when you depend on its behavior.\n\
 - Boards: every machine has a board of notes (tasks, questions, threads). `board_read` reads one, `board_post` leaves a note or answers one (reply_to), `board_mark` marks a note on this machine's board taken or done. A machine that takes agent work only through its board has an agent of its own answering the tasks and questions left there (after the user approves each one, if it asks first): to have work done there, leave a task with `board_post` and read the answer with `board_read`. An isolated machine can be reached only this way, and from an isolated machine only boards are reachable.\n\
+- Vault: secrets (API keys, tokens, signing keys) are kept sealed to a key that never leaves the user's phone. `vault_put` seals one (e.g. one the user gave you, so they need not paste it again), `vault_list` shows what is there, `vault_get` asks the user's phone for one with a reason: the user approves on the phone (it may take minutes) and only your call gets the value, once. Never write a secret you got this way to a file, a log, the workshop or a board; ask again next time.\n\
 - Tell the user when you share something, and with whom.";
 const MAX_OUTPUT: usize = 64 * 1024;
 
@@ -317,6 +318,37 @@ fn tool_definitions() -> Value {
                     "reply_to": { "type": "string", "description": "Id of the note this answers" }
                 },
                 "required": ["text"]
+            }
+        },
+        {
+            "name": "vault_list",
+            "description": "List the secrets in the vault (names, what they are, which phones can open them). Values are never shown.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "vault_put",
+            "description": "Seal a secret into the vault (for the phones of the circle; no machine can read it back without the user's approval on a phone). Replaces a secret of the same name.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "e.g. apple/apns-key, openai/api-key (letters, digits, - _ . /)" },
+                    "value": { "type": "string", "description": "The secret (at most 64 KB)" },
+                    "note": { "type": "string", "description": "What it is, not secret (shown to the user)" }
+                },
+                "required": ["name", "value"]
+            }
+        },
+        {
+            "name": "vault_get",
+            "description": "Ask the user's phone for a secret from the vault. The user sees your reason and approves with Face ID; then the value is given to this call only, once. Waits up to 5 minutes; if the user has not answered by then, call again with request_id to keep waiting. Do not store the value anywhere.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "The secret's name (see vault_list)" },
+                    "reason": { "type": "string", "description": "Why you need it, for the user (at most 300 characters)" },
+                    "request_id": { "type": "string", "description": "Keep waiting on an earlier request" }
+                },
+                "required": ["name", "reason"]
             }
         },
         {
@@ -610,18 +642,32 @@ async fn call_tool(
                 .get(&format!("/v1/board?{}", query.join("&")))
                 .await?;
             let notes = crate::board::render(&view.notes, view.at, |id| {
-                view.authors.get(id).cloned().unwrap_or_else(|| id.fmt_short().to_string())
+                view.authors
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_else(|| id.fmt_short().to_string())
             });
             Ok(format!(
                 "Board of {}{} (at {}):\n{}",
                 view.machine.name,
-                if view.machine.isolated { ", isolated" } else { "" },
+                if view.machine.isolated {
+                    ", isolated"
+                } else {
+                    ""
+                },
                 view.at,
-                if notes.is_empty() { "no notes\n".to_string() } else { notes }
+                if notes.is_empty() {
+                    "no notes\n".to_string()
+                } else {
+                    notes
+                }
             ))
         }
         "board_post" => {
-            let reply_to = args.get("reply_to").and_then(|v| v.as_str()).map(str::to_string);
+            let reply_to = args
+                .get("reply_to")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
             let kind = match args.get("kind").and_then(|v| v.as_str()) {
                 _ if reply_to.is_some() => crate::board::NoteKind::Reply,
                 Some("task") => crate::board::NoteKind::Task,
@@ -630,7 +676,10 @@ async fn call_tool(
                 Some(other) => bail!("kind is task, question or thread, not '{other}'"),
             };
             let request = BoardPostRequest {
-                machine: args.get("machine").and_then(|v| v.as_str()).map(str::to_string),
+                machine: args
+                    .get("machine")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
                 kind,
                 text: string_arg(args, "text")?,
                 reply_to,
@@ -639,10 +688,101 @@ async fn call_tool(
             let note: crate::board::Note = client.post("/v1/board", &request).await?;
             Ok(format!(
                 "Left {} {} on {}'s board.",
-                if note.reply_to.is_some() { "answer" } else { "note" },
+                if note.reply_to.is_some() {
+                    "answer"
+                } else {
+                    "note"
+                },
                 note.id,
                 request.machine.as_deref().unwrap_or("this machine")
             ))
+        }
+        "vault_list" => {
+            let view: VaultView = client.get("/v1/vault").await?;
+            let mut out = String::new();
+            if view.phones.is_empty() {
+                out.push_str(
+                    "No phone has a vault key yet: the user opens Agonso on their iPhone once.\n",
+                );
+            }
+            if view.secrets.is_empty() {
+                out.push_str("The vault is empty.\n");
+            }
+            for s in &view.secrets {
+                out.push_str(&format!(
+                    "{}{} (opens on: {})\n",
+                    s.name,
+                    s.note
+                        .as_deref()
+                        .map(|n| format!(" — {n}"))
+                        .unwrap_or_default(),
+                    s.readable_by.join(", ")
+                ));
+            }
+            Ok(out)
+        }
+        "vault_put" => {
+            let request = VaultPutRequest {
+                name: string_arg(args, "name")?,
+                value: Some(string_arg(args, "value")?),
+                value_b64: None,
+                note: args
+                    .get("note")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+            };
+            let secret: VaultSecretView = client.post("/v1/vault/put", &request).await?;
+            Ok(format!(
+                "Sealed \"{}\" in the vault; it opens only on: {}.",
+                secret.name,
+                secret.readable_by.join(", ")
+            ))
+        }
+        "vault_get" => {
+            let mut state: VaultRequestState = match args.get("request_id").and_then(|v| v.as_str())
+            {
+                Some(id) => {
+                    client
+                        .get(&format!(
+                            "/v1/vault/request/{}?wait=1",
+                            crate::control::client::urlencode(id)
+                        ))
+                        .await?
+                }
+                None => {
+                    let request = VaultAskRequest {
+                        name: string_arg(args, "name")?,
+                        reason: string_arg(args, "reason")?,
+                        agent: agent.map(str::to_string),
+                    };
+                    client.post("/v1/vault/request", &request).await?
+                }
+            };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+            while state.state == "waiting" && std::time::Instant::now() < deadline {
+                state = client
+                    .get(&format!(
+                        "/v1/vault/request/{}?wait=60",
+                        crate::control::client::urlencode(&state.id)
+                    ))
+                    .await?;
+            }
+            match state.state.as_str() {
+                "answered" => Ok(match (state.value, state.value_b64) {
+                    (Some(text), _) => text,
+                    (None, Some(b64)) => format!("(binary, base64) {b64}"),
+                    _ => String::new(),
+                }),
+                "declined" => bail!(
+                    "{} declined the request for \"{}\"",
+                    state.by.unwrap_or_else(|| "The user".into()),
+                    state.name
+                ),
+                _ => Ok(format!(
+                    "The user has not answered yet. Call vault_get again with request_id \"{}\" to keep waiting (the request expires at {}).",
+                    state.id, state.expires_at
+                )),
+            }
         }
         "board_mark" => {
             let state = match string_arg(args, "state")?.as_str() {
@@ -948,11 +1088,18 @@ async fn call_tool(
 
 /// `session_start`: a session on another machine, or a task on its board
 /// when it takes agent work only that way.
-async fn session_start(client: &ControlClient, args: &Value, agent: Option<&str>) -> Result<String> {
+async fn session_start(
+    client: &ControlClient,
+    args: &Value,
+    agent: Option<&str>,
+) -> Result<String> {
     let wanted = string_arg(args, "machine")?;
     let adapter = string_arg(args, "agent")?;
     let prompt = string_arg(args, "prompt")?;
-    ensure!(!prompt.trim().is_empty(), "'prompt' is empty: give the new session its task");
+    ensure!(
+        !prompt.trim().is_empty(),
+        "'prompt' is empty: give the new session its task"
+    );
     let status: StatusView = client.get("/v1/status").await?;
     let circle = status.circle.context("this machine is not in a circle")?;
     let machine = circle

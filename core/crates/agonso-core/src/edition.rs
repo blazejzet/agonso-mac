@@ -41,6 +41,10 @@ pub const SIGNING_TEAM: Option<&str> = None;
 /// No relay plans, usage reports or App Store licenses.
 pub const RELAY_PLANS: bool = false;
 
+/// No push service by default: the official iPhone app's pushes need
+/// Agonso's Apple key. `push_url` may name a push service of your own.
+pub const DEFAULT_PUSH_URL: Option<&str> = None;
+
 /// Domains this edition never connects to (they and their subdomains): Agonso's
 /// servers under their main and second names.
 const REFUSED_DOMAINS: &[&str] = &["agonso.com", "agonso.zyglarski.pl"];

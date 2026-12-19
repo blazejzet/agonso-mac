@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/agonso-core", "crates/agonso-cli"]
 
 [workspace.package]
-version = "0.6.21"
+version = "0.6.22"
 edition = "2024"
 license = "LGPL-3.0-or-later"
 repository = "https://github.com/blazejzet/agonso-mac"
@@ -11,6 +11,7 @@ repository = "https://github.com/blazejzet/agonso-mac"
 
 [workspace.dependencies]
 agonso-core = { path = "crates/agonso-core" }
+aes-gcm = "0.10"
 anyhow = "1"
 async-trait = "0.1"
 axum = { version = "0.8", features = ["ws"] }
@@ -26,6 +27,7 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 iroh = "1.5"
+p256 = { version = "0.13", default-features = false, features = ["ecdh", "std"] }
 libc = "0.2"
 rustix = { version = "1", features = ["fs"] }
 nfsserve = "0.11"

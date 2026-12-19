@@ -116,6 +116,15 @@ pub fn router(daemon: Arc<Daemon>) -> Router {
         .route("/v1/board/mark", post(board_mark))
         .route("/v1/board/approve", post(board_approve))
         .route("/v1/isolation", get(isolation).post(set_isolation))
+        .route("/v1/push", get(push_view))
+        .route("/v1/push/device", post(push_device))
+        .route("/v1/push/test", post(push_test))
+        .route("/v1/vault", get(vault_view))
+        .route("/v1/vault/put", post(vault_put))
+        .route("/v1/vault/request", post(vault_request))
+        .route("/v1/vault/request/{id}", get(vault_wait))
+        .route("/v1/vault/answer", post(vault_answer))
+        .route("/v1/vault/key", post(vault_key))
         .route("/v1/external/resume", post(external_resume))
         .route("/v1/external/{machine}/{id}", get(external_transcript))
         .route("/v1/agents/{machine}/{id}/input", post(agent_input))
@@ -676,7 +685,10 @@ struct BoardQuery {
     wait: Option<u64>,
 }
 
-async fn board_read(State(d): State<AppState>, Query(query): Query<BoardQuery>) -> ApiResult<BoardView> {
+async fn board_read(
+    State(d): State<AppState>,
+    Query(query): Query<BoardQuery>,
+) -> ApiResult<BoardView> {
     let machine = query.machine.unwrap_or_else(|| "self".into());
     Ok(Json(
         d.board_read(&machine, query.since, query.thread, query.wait)
@@ -713,7 +725,98 @@ async fn board_approve(
         )
         .await?;
     }
-    Ok(Json(d.board_approve(body.machine.as_deref(), &body.id, body.approve).await?))
+    Ok(Json(
+        d.board_approve(body.machine.as_deref(), &body.id, body.approve)
+            .await?,
+    ))
+}
+
+async fn push_view(State(d): State<AppState>) -> Json<PushView> {
+    Json(d.push_view().await)
+}
+
+async fn push_device(
+    State(d): State<AppState>,
+    Json(body): Json<PushDeviceRequest>,
+) -> ApiResult<PushView> {
+    let target = match body.token.filter(|t| !t.is_empty()) {
+        Some(token) => Some(crate::push::PushTarget {
+            app: body.app.unwrap_or_else(|| "agonso".into()),
+            token: token.to_ascii_lowercase(),
+        }),
+        None => None,
+    };
+    d.set_push_device(target)?;
+    Ok(Json(d.push_view().await))
+}
+
+async fn push_test(State(d): State<AppState>) -> ApiResult<PushTestResult> {
+    Ok(Json(PushTestResult {
+        sent: d.push_test().await?,
+    }))
+}
+
+async fn vault_view(State(d): State<AppState>) -> Json<VaultView> {
+    Json(d.vault_view().await)
+}
+
+async fn vault_put(
+    State(d): State<AppState>,
+    Json(body): Json<VaultPutRequest>,
+) -> ApiResult<VaultSecretView> {
+    use base64::Engine;
+    let plain = match (body.value, body.value_b64) {
+        (Some(text), None) => text.into_bytes(),
+        (None, Some(b64)) => base64::engine::general_purpose::STANDARD.decode(b64.trim())?,
+        _ => return Err(anyhow::anyhow!("give value or value_b64").into()),
+    };
+    Ok(Json(d.vault_put(&body.name, &plain, body.note)?))
+}
+
+async fn vault_request(
+    State(d): State<AppState>,
+    Json(body): Json<VaultAskRequest>,
+) -> ApiResult<VaultRequestState> {
+    Ok(Json(d.vault_request(
+        &body.name,
+        &body.reason,
+        body.agent,
+    )?))
+}
+
+#[derive(Deserialize)]
+struct VaultWaitQuery {
+    #[serde(default)]
+    wait: u64,
+}
+
+async fn vault_wait(
+    State(d): State<AppState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    axum::extract::Query(query): axum::extract::Query<VaultWaitQuery>,
+) -> ApiResult<VaultRequestState> {
+    Ok(Json(d.vault_wait(&id, query.wait).await?))
+}
+
+async fn vault_answer(
+    State(d): State<AppState>,
+    Json(body): Json<VaultAnswerRequest>,
+) -> ApiResult<serde_json::Value> {
+    d.vault_answer(&body.machine, &body.id, body.approve, body.sealed)
+        .await?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn vault_key(
+    State(d): State<AppState>,
+    Json(body): Json<VaultKeyRequest>,
+) -> ApiResult<VaultView> {
+    let key = body
+        .public_key
+        .filter(|k| !k.is_empty())
+        .map(|public_key| crate::vault::VaultKey { public_key });
+    d.set_vault_key(key)?;
+    Ok(Json(d.vault_view().await))
 }
 
 async fn isolation(State(d): State<AppState>) -> Json<IsolationView> {

@@ -13,14 +13,16 @@
 //!   restarts into them when no session is running ([`crate::updates`]);
 //! * **usage** — meters relayed traffic, reports it to the Worker and
 //!   throttles relayed sends over the plan's limit ([`crate::usage`]);
+//! * **push** — tells the circle's phones when something here waits for
+//!   the user ([`crate::push`], `push_ext`);
 //! * **control API** — see [`crate::control`].
 
 mod activity_ext;
-mod board_agent;
-mod board_ext;
 mod agents_ext;
 mod approvals;
 mod automation;
+mod board_agent;
+mod board_ext;
 mod confirm;
 pub use confirm::loosened;
 mod console_ext;
@@ -34,10 +36,12 @@ mod integrations_ext;
 mod membership;
 mod models;
 mod projects_ext;
+mod push_ext;
 mod settings_ext;
 mod ssh_ext;
 mod updates_ext;
 mod usage_ext;
+mod vault_ext;
 mod vscode;
 mod workshop_ext;
 
@@ -186,6 +190,10 @@ pub struct Daemon {
     board_runs: board_agent::BoardAgentRuns,
     /// The controller's newest list of isolated machines.
     isolation: RwLock<Option<crate::isolation::SignedIsolation>>,
+    /// Push notifications to the circle's phones (see `push_ext`).
+    push: push_ext::PushRuntime,
+    /// Sealed secrets and requests for them (see `vault_ext`).
+    vault: vault_ext::VaultRuntime,
 }
 
 /// Why [`Daemon::run`] returned.
@@ -265,13 +273,17 @@ impl Daemon {
         sessions.set_credentials(config.container_credentials.clone());
         let updater = crate::updates::Updater::new(&paths.home, exe, config.updates_enabled);
         let usage = usage_ext::UsageRuntime::load(&paths.home, &config);
-        let external = Arc::new(crate::agents::external::ExternalScanner::new(
-            std::env::var_os("HOME").map(Into::into).unwrap_or_default(),
-            paths.external_own(),
-        )
-        .with_marks(paths.activity_marks()));
+        let external = Arc::new(
+            crate::agents::external::ExternalScanner::new(
+                std::env::var_os("HOME").map(Into::into).unwrap_or_default(),
+                paths.external_own(),
+            )
+            .with_marks(paths.activity_marks()),
+        );
         let board = crate::board::Board::load(paths.board())?;
         let isolation = read_json::<crate::isolation::SignedIsolation>(&paths.isolation())?;
+        let push = push_ext::PushRuntime::load(&paths.home);
+        let vault = vault_ext::VaultRuntime::load(&paths.home);
 
         Ok(Arc::new(Self {
             started_remote: automation::StartedRemote::load(&paths.home),
@@ -317,6 +329,8 @@ impl Daemon {
             board_changed: tokio::sync::Notify::new(),
             board_runs: Default::default(),
             isolation: RwLock::new(isolation),
+            push,
+            vault,
         }))
     }
 
@@ -332,6 +346,7 @@ impl Daemon {
         tasks.spawn(self.clone().automation_loop());
         tasks.spawn(self.clone().integrations_loop());
         tasks.spawn(self.clone().board_agent_loop());
+        tasks.spawn(self.clone().push_loop());
         if crate::edition::RELAY_PLANS {
             tasks.spawn(self.clone().usage_loop());
         }
@@ -1258,6 +1273,14 @@ impl Daemon {
                 let response = self.serve_board_approve(peer, &id, approve);
                 write_frame(&mut send, &response).await?;
             }
+            Request::VaultAnswer {
+                id,
+                approve,
+                sealed,
+            } => {
+                let response = self.serve_vault_answer(peer, &id, approve, sealed);
+                write_frame(&mut send, &response).await?;
+            }
             Request::BoardRead { since, thread } => {
                 let notes = self.board.list(since, thread.as_deref());
                 write_frame(&mut send, &Response::Notes { notes }).await?;
@@ -1364,6 +1387,18 @@ impl Daemon {
             isolation: self.isolation(),
             board: Some(self.board.summary()),
             board_only: config.agent_work_via_board,
+            // Also across an isolation fence: the board's questions reach
+            // the phone this way.
+            push: self.is_member(&peer).then(|| self.push_device()).flatten(),
+            vault_key: self
+                .is_member(&peer)
+                .then(|| self.vault_own_key())
+                .flatten(),
+            vault_requests: if self.is_member(&peer) {
+                self.vault_requests_for(&peer)
+            } else {
+                Vec::new()
+            },
         };
         if fenced {
             status.services.clear();
@@ -1374,6 +1409,7 @@ impl Daemon {
             status.accepts_remote_agents = false;
             status.accepts_approvals_from_you = false;
             status.workshop_digest = String::new();
+            status.vault_requests.clear();
         }
         status
     }
@@ -2011,7 +2047,10 @@ impl Daemon {
 /// How sessions start the MCP server: this very binary (`agonso mcp`), so it
 /// always matches the daemon's version.
 fn mcp_server_for(config: &Config, exe: &std::path::Path) -> Option<crate::agents::McpServer> {
-    if !config.session_mcp || exe.as_os_str().is_empty() || cfg!(any(target_os = "ios", target_os = "tvos")) {
+    if !config.session_mcp
+        || exe.as_os_str().is_empty()
+        || cfg!(any(target_os = "ios", target_os = "tvos"))
+    {
         return None;
     }
     let env = std::env::var("AGONSO_HOME")
@@ -2149,7 +2188,9 @@ pub fn daemon_process_count() -> usize {
     crate::procs::processes()
         .values()
         .filter(|p| {
-            p.args.first().is_some_and(|a| a.ends_with("/agonso") || a == "agonso")
+            p.args
+                .first()
+                .is_some_and(|a| a.ends_with("/agonso") || a == "agonso")
                 && p.args.get(1).is_some_and(|a| a == "daemon")
         })
         .count()

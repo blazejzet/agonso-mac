@@ -52,11 +52,13 @@ pub mod pairing;
 pub mod power;
 pub mod procs;
 pub mod projects;
+pub mod push;
 pub mod services;
 pub mod ssh;
 pub mod updates;
 pub mod usage;
 pub mod util;
+pub mod vault;
 pub mod workshop;
 
 /// Version of this library, reported to peers and to the control API.

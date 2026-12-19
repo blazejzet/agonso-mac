@@ -30,7 +30,11 @@ use crate::net::sanitize::{clean_line, clean_text};
 const DIALOG_SECS: u64 = 90;
 
 /// What the person is in front of, in messages.
-const HERE: &str = if cfg!(target_os = "macos") { "this Mac" } else { "this computer" };
+const HERE: &str = if cfg!(target_os = "macos") {
+    "this Mac"
+} else {
+    "this computer"
+};
 /// After a "no", further questions are refused for this long, so a process
 /// can't keep asking until someone clicks the wrong button.
 const QUIET_AFTER_DENIAL: Duration = Duration::from_secs(30);
@@ -282,13 +286,22 @@ fn loosened_between(before: &crate::config::Config, after: &crate::config::Confi
         changes.push(format!(
             "• {} on this Mac takes the tasks and questions other machines leave on its board{}.",
             crate::net::sanitize::clean_line(agent, 40),
-            if after.board_ask_first { ", each one once it is approved" } else { ", without asking" }
+            if after.board_ask_first {
+                ", each one once it is approved"
+            } else {
+                ", without asking"
+            }
         ));
     } else if after.board_agent.is_some() && before.board_ask_first && !after.board_ask_first {
-        changes.push("• Tasks left on this Mac's board start without being approved first.".to_string());
+        changes.push(
+            "• Tasks left on this Mac's board start without being approved first.".to_string(),
+        );
     }
     if before.agent_work_via_board && !after.agent_work_via_board && after.allow_remote_agents {
-        changes.push("• Other machines may start agent sessions here again, not only through the board.".to_string());
+        changes.push(
+            "• Other machines may start agent sessions here again, not only through the board."
+                .to_string(),
+        );
     }
     let new_approvers: Vec<&String> = after
         .remote_approvers
@@ -332,6 +345,7 @@ fn loosened_between(before: &crate::config::Config, after: &crate::config::Confi
         ("update_channel", "The update channel changes to"),
         ("rendezvous_url", "Pairing and usage reports go through"),
         ("relay_url", "Connections are relayed by"),
+        ("push_url", "Push notifications for your phones go through"),
         ("board_agent_folder", "The board's agent works in"),
     ] {
         if was.get(key) != is.get(key) {
@@ -407,7 +421,13 @@ mod tests {
             ..Config::default()
         };
         // Taking work only through the board tightens.
-        assert!(loosened(&patch(serde_json::json!({ "other": { "agent_work_via_board": true } })), Some(&current)).is_empty());
+        assert!(
+            loosened(
+                &patch(serde_json::json!({ "other": { "agent_work_via_board": true } })),
+                Some(&current)
+            )
+            .is_empty()
+        );
         for p in [
             serde_json::json!({ "other": { "board_agent": "claude-code" } }),
             serde_json::json!({ "other": { "board_agent_folder": "/" } }),
@@ -425,6 +445,12 @@ mod tests {
         ] {
             assert_eq!(loosened(&patch(p.clone()), Some(&fenced)).len(), 1, "{p}");
         }
-        assert!(loosened(&patch(serde_json::json!({ "other": { "board_agent": null } })), Some(&fenced)).is_empty());
+        assert!(
+            loosened(
+                &patch(serde_json::json!({ "other": { "board_agent": null } })),
+                Some(&fenced)
+            )
+            .is_empty()
+        );
     }
 }
