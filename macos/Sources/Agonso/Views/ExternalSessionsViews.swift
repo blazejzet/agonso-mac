@@ -36,11 +36,15 @@ private struct MachineExternalView: View {
     let machine: MachineExternal
     @State private var showAll = false
 
-    static let collapsedCount = 6
+    /// A closed session stays in the list this long after its last activity, then it is hidden.
+    static let closedShownFor: TimeInterval = 10 * 60
 
     var body: some View {
         let title = machine.machine.isSelf ? "Other apps on this Mac" : "Other apps on \(machine.machine.name)"
-        let visible = showAll ? machine.sessions : Array(machine.sessions.prefix(Self.collapsedCount))
+        // Open sessions, and closed ones for a few minutes; the rest of the day's behind a button.
+        let now = Date.now.timeIntervalSince1970
+        let current = machine.sessions.filter { !$0.isClosed || now - TimeInterval($0.updatedAt) < Self.closedShownFor }
+        let visible = showAll ? machine.sessions : current
         let hidden = machine.sessions.count - visible.count
         PanelSection(title, accessory: {
             let open = machine.sessions.filter { !$0.isClosed }.count
@@ -51,9 +55,9 @@ private struct MachineExternalView: View {
                     ExternalSessionRow(ref: ExternalRef(machine: machine.machine, session: session))
                 }
             }
-            if hidden > 0 || (showAll && machine.sessions.count > Self.collapsedCount) {
+            if hidden > 0 || (showAll && machine.sessions.count > current.count) {
                 PanelRow(showsDivider: false) {
-                    Button(showAll ? "Show Fewer" : "Show \(hidden) More") { showAll.toggle() }
+                    Button(showAll ? "Hide Closed Sessions" : "Show \(hidden) Closed") { showAll.toggle() }
                         .dsButton(.link)
                 }
             }

@@ -49,8 +49,14 @@ struct AgentsSection: View {
 private struct MachineAgentsView: View {
     @Environment(AppModel.self) private var model
     let machine: MachineAgents
+    @State private var showEnded = false
 
     var body: some View {
+        // Running sessions, and ended ones for a few minutes; older ended ones behind a button.
+        let now = Date.now.timeIntervalSince1970
+        let shown = machine.sessions.filter { showEnded || !$0.endedLongAgo(now: now) }
+        let hidden = machine.sessions.count - shown.count
+        let canHide = showEnded && machine.sessions.contains { $0.endedLongAgo(now: now) }
         PanelSection(machine.machine.isSelf ? "\(machine.machine.name) (this Mac)" : machine.machine.name, accessory: {
             HStack(spacing: DS.Space.s) {
                 if !machine.machine.isSelf {
@@ -63,12 +69,18 @@ private struct MachineAgentsView: View {
                 StatusPill(status: machine.machine.online ? .online : .offline)
             }
         }) {
-            PanelRow(showsDivider: !machine.sessions.isEmpty) {
+            PanelRow(showsDivider: !shown.isEmpty || hidden > 0 || canHide) {
                 adapters
             }
-            ForEach(Array(machine.sessions.enumerated()), id: \.element.id) { index, session in
-                PanelRow(showsDivider: index < machine.sessions.count - 1) {
+            ForEach(Array(shown.enumerated()), id: \.element.id) { index, session in
+                PanelRow(showsDivider: index < shown.count - 1 || hidden > 0 || canHide) {
                     SessionRow(ref: SessionRef(machine: machine.machine, session: session))
+                }
+            }
+            if hidden > 0 || canHide {
+                PanelRow(showsDivider: false) {
+                    Button(showEnded ? "Hide Ended Sessions" : "Show \(hidden) Ended") { showEnded.toggle() }
+                        .dsButton(.link)
                 }
             }
         }
@@ -103,6 +115,15 @@ private struct MachineAgentsView: View {
 }
 
 extension SessionInfo {
+    /// An ended session stays in the list this long (from its last output), then it is hidden.
+    static let endedShownFor: TimeInterval = 10 * 60
+
+    /// Ended more than `endedShownFor` ago.
+    func endedLongAgo(now: TimeInterval) -> Bool {
+        guard !status.isRunning else { return false }
+        return now - TimeInterval(lastOutputAt ?? startedAt) > Self.endedShownFor
+    }
+
     /// Waiting for the human, producing output right now, idle, or ended.
     var presence: PresenceStatus {
         guard status.isRunning else { return .offline }
