@@ -277,7 +277,9 @@ impl ModelAccess {
             return;
         }
         match key {
-            Some(key) => self.keys.set(port, Some(Credential::Bearer(key.to_string()))),
+            Some(key) => self
+                .keys
+                .set(port, Some(Credential::Bearer(key.to_string()))),
             None => {
                 if matches!(self.keys.get(port), Some(Credential::Bearer(_))) {
                     self.keys.set(port, None);

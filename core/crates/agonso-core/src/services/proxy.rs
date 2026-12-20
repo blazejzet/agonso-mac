@@ -82,11 +82,15 @@ async fn handle(
         .next()
         .unwrap_or_default()
         .to_ascii_uppercase();
+    // Opened as a page of its own, not framed inside the other site's page
+    // (where that site could trick clicks on it).
+    let top_level = header(&head, "sec-fetch-dest")
+        .is_none_or(|d| d.trim().eq_ignore_ascii_case("document"));
     if crate::util::from_foreign_page(
         header(&head, "origin").as_deref(),
         header(&head, "sec-fetch-site").as_deref(),
         header(&head, "sec-fetch-mode").as_deref(),
-        matches!(method.as_str(), "GET" | "HEAD"),
+        matches!(method.as_str(), "GET" | "HEAD") && top_level,
     ) {
         return respond(
             &mut socket,
@@ -195,9 +199,10 @@ fn parse_host(host: &str) -> Option<(String, String)> {
         .to_lowercase();
     // Only names that can only mean "this computer" are accepted, so a web
     // page using DNS rebinding (Host: something.attacker.com) gets nothing.
-    let host = host
-        .strip_suffix(".localhost")
-        .or_else(|| host.strip_suffix(".agonso"))?;
+    // Not `.agonso`: nothing makes browsers resolve it locally, so a network's
+    // DNS server could answer it and rebind it (the SSH names `x.agonso` are
+    // aliases in ~/.ssh/config, never looked up).
+    let host = host.strip_suffix(".localhost")?;
     let (service, machine) = host.rsplit_once('.')?;
     if service.is_empty() || machine.is_empty() {
         return None;
@@ -249,10 +254,7 @@ mod tests {
         );
         assert_eq!(parse_host("localhost:7780"), None);
         assert_eq!(parse_host("web.studio.attacker.com"), None);
-        assert_eq!(
-            parse_host("web.studio.agonso"),
-            Some(("web".into(), "studio".into()))
-        );
+        assert_eq!(parse_host("web.studio.agonso"), None);
         assert_eq!(
             parse_host("web.shop.studio.localhost"),
             Some(("web.shop".into(), "studio".into()))

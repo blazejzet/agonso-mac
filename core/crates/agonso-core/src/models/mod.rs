@@ -159,9 +159,7 @@ pub async fn detect(
     let probes = providers.iter().map(|p| {
         let key = key_for(p.port);
         async move {
-            let infra = async {
-                p.id == deepfellow::ID && deepfellow::identify(p.port).await
-            };
+            let infra = async { p.id == deepfellow::ID && deepfellow::identify(p.port).await };
             let (probe, version, infra) = tokio::join!(
                 probe(p.port, key.as_deref()),
                 local_mlx::identify(p.port),

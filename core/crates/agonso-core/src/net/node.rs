@@ -63,7 +63,10 @@ impl Node {
             // network reaches (a firewall may block the main domain).
             let urls = crate::mirrors::alternatives(url)
                 .iter()
-                .map(|u| u.parse::<iroh::RelayUrl>().map_err(|e| anyhow!("invalid relay_url {u}: {e}")))
+                .map(|u| {
+                    u.parse::<iroh::RelayUrl>()
+                        .map_err(|e| anyhow!("invalid relay_url {u}: {e}"))
+                })
                 .collect::<Result<Vec<_>>>()?;
             relays = urls.clone();
             builder = builder.relay_mode(iroh::RelayMode::custom(urls));
@@ -291,13 +294,16 @@ impl Node {
 fn with_relay_twins(addr: EndpointAddr, own: &[iroh::RelayUrl]) -> EndpointAddr {
     let mut add: Vec<iroh::RelayUrl> = addr
         .relay_urls()
-        .filter_map(|url| crate::mirrors::twin(url.as_str().trim_end_matches('/').trim_end_matches('.')))
+        .filter_map(|url| {
+            crate::mirrors::twin(url.as_str().trim_end_matches('/').trim_end_matches('.'))
+        })
         .filter_map(|url| url.parse().ok())
         .collect();
     if addr.relay_urls().next().is_none() {
         add.extend(own.iter().cloned());
     }
-    add.into_iter().fold(addr, |addr, url| addr.with_relay_url(url))
+    add.into_iter()
+        .fold(addr, |addr, url| addr.with_relay_url(url))
 }
 
 #[cfg(test)]
@@ -305,7 +311,10 @@ mod tests {
     #[test]
     fn a_peer_on_a_relay_with_a_mirror_is_reached_under_both_names() {
         use iroh::{EndpointAddr, RelayUrl, SecretKey};
-        let Some((main, mirror)) = crate::edition::MIRRORS.iter().find(|(m, _)| m.contains("relay")) else {
+        let Some((main, mirror)) = crate::edition::MIRRORS
+            .iter()
+            .find(|(m, _)| m.contains("relay"))
+        else {
             return; // the public edition has no mirrors
         };
         let id = SecretKey::from_bytes(&[7; 32]).public();
@@ -313,11 +322,20 @@ mod tests {
         let mirror: RelayUrl = mirror.parse().unwrap();
         let other: RelayUrl = "https://relay.example.net".parse().unwrap();
 
-        let addr = super::with_relay_twins(EndpointAddr::new(id).with_relay_url(main.clone()), std::slice::from_ref(&other));
+        let addr = super::with_relay_twins(
+            EndpointAddr::new(id).with_relay_url(main.clone()),
+            std::slice::from_ref(&other),
+        );
         let urls: Vec<_> = addr.relay_urls().cloned().collect();
-        assert!(urls.contains(&main) && urls.contains(&mirror) && !urls.contains(&other), "{urls:?}");
+        assert!(
+            urls.contains(&main) && urls.contains(&mirror) && !urls.contains(&other),
+            "{urls:?}"
+        );
 
-        let addr = super::with_relay_twins(EndpointAddr::new(id).with_relay_url(other.clone()), std::slice::from_ref(&main));
+        let addr = super::with_relay_twins(
+            EndpointAddr::new(id).with_relay_url(other.clone()),
+            std::slice::from_ref(&main),
+        );
         assert_eq!(addr.relay_urls().cloned().collect::<Vec<_>>(), vec![other]);
 
         let addr = super::with_relay_twins(EndpointAddr::new(id), &[main.clone(), mirror.clone()]);

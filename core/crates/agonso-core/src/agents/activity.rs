@@ -369,9 +369,7 @@ pub fn classify_tool(name: &str, input: &Value) -> Doing {
         }
         "WebFetch" | "WebSearch" => Doing::Browsing,
         "Task" | "Agent" => Doing::Delegating,
-        "TodoWrite" | "TaskCreate" | "TaskUpdate" | "TaskList" | "EnterPlanMode" => {
-            Doing::Planning
-        }
+        "TodoWrite" | "TaskCreate" | "TaskUpdate" | "TaskList" | "EnterPlanMode" => Doing::Planning,
         "AskUserQuestion" | "ExitPlanMode" => Doing::Asking,
         other if other.starts_with("mcp__") => {
             let lower = other.to_ascii_lowercase();
@@ -436,8 +434,21 @@ pub fn classify_command(command: &str) -> Doing {
         .collect();
     let has = |w: &str| words.contains(&w);
     if [
-        "test", "tests", "pytest", "jest", "vitest", "xcodebuild", "build", "check", "clippy",
-        "tsc", "make", "gradle", "mvn", "ctest", "swiftc",
+        "test",
+        "tests",
+        "pytest",
+        "jest",
+        "vitest",
+        "xcodebuild",
+        "build",
+        "check",
+        "clippy",
+        "tsc",
+        "make",
+        "gradle",
+        "mvn",
+        "ctest",
+        "swiftc",
     ]
     .iter()
     .any(|w| has(w))
@@ -446,9 +457,11 @@ pub fn classify_command(command: &str) -> Doing {
     {
         return Doing::Testing;
     }
-    if ["rg", "grep", "find", "ls", "cat", "head", "tail", "sed", "less", "wc"]
-        .iter()
-        .any(|w| words.first() == Some(w))
+    if [
+        "rg", "grep", "find", "ls", "cat", "head", "tail", "sed", "less", "wc",
+    ]
+    .iter()
+    .any(|w| words.first() == Some(w))
     {
         return Doing::Reading;
     }
@@ -656,12 +669,20 @@ mod tests {
         assert_eq!(asking.doing, Doing::Asking);
 
         let thinking = TailFacts::from_claude(&lines(&[
-            assistant_tool("a", "Bash", json!({"command":"cargo test"}), "2026-12-17T10:00:00Z"),
+            assistant_tool(
+                "a",
+                "Bash",
+                json!({"command":"cargo test"}),
+                "2026-12-17T10:00:00Z",
+            ),
             result("a", "2026-12-17T10:01:00Z"),
         ]));
         assert_eq!(thinking.doing, Doing::Thinking);
         assert!(!thinking.tool_open);
-        assert_eq!(thinking.last_answer_at, super_parse_time("2026-12-17T10:01:00Z"));
+        assert_eq!(
+            thinking.last_answer_at,
+            super_parse_time("2026-12-17T10:01:00Z")
+        );
 
         let idle = TailFacts::from_claude(&lines(&[json!({"type":"assistant",
             "message":{"content":[{"type":"text","text":"done"}]}})]));
@@ -671,7 +692,10 @@ mod tests {
     #[test]
     fn commands_are_classified() {
         assert_eq!(classify_command("cargo test -p x"), Doing::Testing);
-        assert_eq!(classify_command("xcodebuild -scheme A build"), Doing::Testing);
+        assert_eq!(
+            classify_command("xcodebuild -scheme A build"),
+            Doing::Testing
+        );
         assert_eq!(classify_command("rg foo src"), Doing::Reading);
         assert_eq!(classify_command("git commit -m x"), Doing::Running);
         assert_eq!(
@@ -679,7 +703,10 @@ mod tests {
             Doing::Delegating
         );
         assert_eq!(classify_tool("WebSearch", &Value::Null), Doing::Browsing);
-        assert_eq!(classify_tool("mcp__agonso__sessions_list", &Value::Null), Doing::Talking);
+        assert_eq!(
+            classify_tool("mcp__agonso__sessions_list", &Value::Null),
+            Doing::Talking
+        );
     }
 
     #[test]
@@ -716,8 +743,11 @@ mod tests {
         assert!(!mark.waiting(Some(mark.at + 1)));
         // Ids that could leave the folder are refused.
         assert!(
-            record_hook(&marks, &json!({"session_id":"../x","hook_event_name":"Notification"}))
-                .is_err()
+            record_hook(
+                &marks,
+                &json!({"session_id":"../x","hook_event_name":"Notification"})
+            )
+            .is_err()
         );
     }
 

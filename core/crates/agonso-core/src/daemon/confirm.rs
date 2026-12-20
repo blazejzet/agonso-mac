@@ -11,7 +11,10 @@
 //!
 //! Where no dialog can be shown (no one logged in at the screen, SSH-only
 //! Macs, Linux servers without a desktop) such requests are refused, unless
-//! `confirm_on_screen` is turned off in `config.json` by hand.
+//! `confirm_on_screen` is turned off in `config.json` by hand. That switch
+//! counts only while nobody is logged in at the screen: any process of the
+//! user (an agent with a shell, too) can edit `config.json`, so where a
+//! dialog can be shown, it is shown.
 //!
 //! On Linux the dialog is `zenity` or `kdialog`, on the desktop session the
 //! daemon runs in (`DISPLAY` / `WAYLAND_DISPLAY`). The iPhone and Apple TV
@@ -50,7 +53,7 @@ impl Daemon {
     /// Ask the person at this Mac to allow `what` (one sentence, shown as the
     /// dialog's title) with `detail` below it. `Ok` only when they click Allow.
     pub async fn confirm_on_screen(&self, what: &str, detail: &str) -> Result<()> {
-        if !self.config().confirm_on_screen {
+        if !self.config().confirm_on_screen && !someone_at_screen() {
             return Ok(());
         }
         // Automated tests run without anyone to click (debug builds only).
@@ -87,6 +90,31 @@ impl Daemon {
             }
         }
     }
+}
+
+/// Whether this user is logged in at the screen, where a dialog can be shown.
+#[cfg(target_os = "macos")]
+fn someone_at_screen() -> bool {
+    use std::os::unix::fs::MetadataExt;
+    // `/dev/console` belongs to the user logged in at the screen (root at
+    // the login window).
+    // SAFETY: getuid has no preconditions.
+    let uid = unsafe { libc::getuid() };
+    std::fs::metadata("/dev/console").is_ok_and(|m| m.uid() == uid)
+}
+
+/// Whether a desktop session is there to show a dialog in.
+#[cfg(target_os = "linux")]
+fn someone_at_screen() -> bool {
+    ["DISPLAY", "WAYLAND_DISPLAY"]
+        .iter()
+        .any(|v| std::env::var_os(v).is_some_and(|v| !v.is_empty()))
+}
+
+/// The iPhone and Apple TV apps ask in their own UI.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn someone_at_screen() -> bool {
+    false
 }
 
 /// Show the dialog; `Ok(true)` for Allow, `Ok(false)` for Cancel or no answer.

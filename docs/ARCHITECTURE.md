@@ -68,6 +68,19 @@ exchange iroh addresses plus signatures over the session transcript; the
 controller appends `AddMember` and sends the signed log. The rendezvous allows
 one guess per code and forgets everything after 10 minutes.
 
+Both sides show two **check words** derived from the key exchange. The new
+machine asks its user before it stores the circle ("Join *circle*, controlled
+by *machine*?", with the words): whoever types a code first becomes its
+controller, so a code read off a screen by someone else is caught there, since
+the real controller was refused and showed no words.
+
+**Leaving** (`agonso leave`, `POST /v1/circle/leave`): the machine asks the
+controller to remove it (`LeaveCircle`, which appends `RemoveMember`), forgets
+the circle and throws its machine key away; the daemon restarts with a new
+key (phones and development builds make one at their next start). The old key
+therefore can't reach the circle again or join another one. When the
+controller can't be reached, the CLI says to remove the machine there too.
+
 ## Peer protocol
 
 One QUIC connection per peer pair (ALPN `agonso/peer/1`), one bidirectional
@@ -248,7 +261,12 @@ A plain folder (`~/Agonso/Workshop`) synced across the circle:
   (Docker-compatible engine, only the working directory mounted, CLI installed on first run).
 - Sessions are PTYs owned by the daemon with 512 KiB of scrollback; any number
   of local or remote viewers can attach. Starting/attaching from another machine
-  requires the owner to enable `allow_remote_agents`.
+  requires the owner to enable `allow_remote_agents`. Typing into, attaching
+  to or stopping a session from another machine is for the machine that
+  started it, the controller, the machine's `remote_approvers` and phones, so
+  other members can't drive sessions the user started there. Command-line
+  `args` for a remotely started agent are taken only from the controller (from
+  others they could switch the agent's safeguards off).
 
 ## Projects
 
@@ -458,9 +476,12 @@ service (Screen Sharing must be turned on in System Settings).
   agent CLIs, model servers, Screen Sharing.
 - Names are recorded in the circle log; a member renaming itself asks the
   controller (`RenameSelf`) to append the change.
-- Hardening: the by-name proxy accepts only `*.localhost` / `*.agonso` hosts
-  and the model gateway only loopback hosts, so DNS-rebinding web pages can't
-  reach circle services through the browser.
+- Hardening: the by-name proxy accepts only `*.localhost` hosts (not
+  `*.agonso`, which a network's DNS server could answer and rebind; the SSH
+  names `x.agonso` are aliases in `~/.ssh/config`, never looked up) and the
+  model gateway only loopback hosts, so DNS-rebinding web pages can't reach
+  circle services through the browser. A link from another site opens a
+  service as a page of its own; framed in another site's page it is refused.
 - Starting the daemon (`launcher`): the CLI, the app and a daemon restarting
   into an update all start it with `posix_spawn`, in its own process group and
   with macOS "responsibility" disclaimed. macOS attributes privacy decisions to
@@ -569,8 +590,17 @@ app is in the background, and hides pushes while it is open.
 Secrets sealed to keys that stay on the user's phones (module `vault`,
 `daemon/vault_ext.rs`, the app's `Vault/`). A phone makes a P-256 key in its
 Secure Enclave (each use needs Face ID or the passcode) and sends the public
-half with its status (`PeerStatus.vault_key`); Macs keep the last key of each
-member phone in `vault_keys.json`.
+half with its status (`PeerStatus.vault_key`).
+
+A key in a status is only an offer: any member (or a modified build on one)
+could call itself a phone. The **controller** asks on its screen once per new
+key ("Let *iPhone* open the vault's secrets?") and signs the list of phones
+and their keys (`vault_recipients`, `{circle_id, seq, ts, keys}`, context
+`agonso/vault-recipients/v1`), passed on in every status like the isolation
+list; machines take a valid one with a higher `seq` and seal only to the keys
+on it (`vault_keys.json`). The controller's first list holds the keys it
+already used, without asking; until a machine has a list it keeps the keys it
+knew before (0.6.25).
 
 - **Sealing**: random content key, AES-256-GCM with the name as associated
   data; per phone, the content key wrapped under HKDF-SHA256 of an ECDH with a
@@ -613,7 +643,8 @@ what differs:
   autostart on; nothing needs root.
 - **Confirmations**: a `zenity` or `kdialog` dialog on the desktop session
   (`DISPLAY` / `WAYLAND_DISPLAY`). Without one the request is refused, as on
-  an SSH-only Mac, unless `confirm_on_screen` is turned off by hand.
+  an SSH-only Mac, unless `confirm_on_screen` is turned off by hand (it counts
+  only while there is no desktop session).
 - **Processes and ports** come from `/proc` (`procs.rs`): `ps` and `lsof`
   differ or are missing.
 - Not on Linux yet: mounting other machines' projects (NFS, macOS only),

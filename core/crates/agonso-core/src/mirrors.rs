@@ -106,7 +106,10 @@ mod tests {
     fn a_main_address_gets_its_mirror_and_back() {
         assert_eq!(
             alternatives_in(TABLE, "https://example.com/updates/stable.json"),
-            ["https://example.com/updates/stable.json", "https://mirror.example.net/updates/stable.json"]
+            [
+                "https://example.com/updates/stable.json",
+                "https://mirror.example.net/updates/stable.json"
+            ]
         );
         assert_eq!(
             alternatives_in(TABLE, "https://app.mirror.example.net"),
@@ -114,7 +117,10 @@ mod tests {
         );
         assert_eq!(
             alternatives_in(TABLE, "HTTPS://App.Example.com/v1/usage?x=1"),
-            ["HTTPS://App.Example.com/v1/usage?x=1", "https://app.mirror.example.net/v1/usage?x=1"]
+            [
+                "HTTPS://App.Example.com/v1/usage?x=1",
+                "https://app.mirror.example.net/v1/usage?x=1"
+            ]
         );
     }
 
@@ -135,12 +141,18 @@ mod tests {
     #[tokio::test]
     async fn first_ok_moves_on_only_when_asked() {
         // The official edition has mirrors; the public one has none (one attempt).
-        let Some((main, mirror)) = MIRRORS.first() else { return };
+        let Some((main, mirror)) = MIRRORS.first() else {
+            return;
+        };
         let tried = std::sync::Mutex::new(Vec::new());
-        let got: Result<String, &str> = first_ok(main, |_| true, |u| {
-            tried.lock().unwrap().push(u.clone());
-            async move { if u == *main { Err("blocked") } else { Ok(u) } }
-        })
+        let got: Result<String, &str> = first_ok(
+            main,
+            |_| true,
+            |u| {
+                tried.lock().unwrap().push(u.clone());
+                async move { if u == *main { Err("blocked") } else { Ok(u) } }
+            },
+        )
         .await;
         assert_eq!(got.as_deref(), Ok(*mirror));
         assert_eq!(tried.lock().unwrap().len(), 2);
@@ -149,8 +161,12 @@ mod tests {
             first_ok(main, |_| false, |_| async { Err("the server said no") }).await;
         assert_eq!(got, Err("the server said no"));
 
-        let got: Result<String, String> =
-            first_ok(main, |_| true, |u| async move { Err(format!("failed {u}")) }).await;
+        let got: Result<String, String> = first_ok(
+            main,
+            |_| true,
+            |u| async move { Err(format!("failed {u}")) },
+        )
+        .await;
         assert_eq!(got, Err(format!("failed {main}")));
     }
 }

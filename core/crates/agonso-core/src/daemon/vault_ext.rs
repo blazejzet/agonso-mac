@@ -10,7 +10,11 @@
 //!   to its one caller, once.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -27,6 +31,7 @@ use crate::{
     net::{Request, Response, VaultRequestInfo},
     util::{now_secs, read_json, write_json, write_private_atomic},
     vault::{self, OneTimeKey, Sealed, VaultKey},
+    vault_recipients::{SignedVaultRecipients, VaultRecipients, same_key},
 };
 
 /// How long a request waits for the user.
@@ -35,6 +40,8 @@ const REQUEST_TTL_SECS: u64 = 10 * 60;
 const MAX_REQUESTS: usize = 16;
 /// Longest single wait of `GET /v1/vault/request/{id}`.
 pub const MAX_WAIT_SECS: u64 = 120;
+/// Where the controller's list of phones is kept.
+const LIST_FILE: &str = "vault_recipients.json";
 /// The first version whose phones answer export requests.
 const EXPORT_SINCE: (u64, u64, u64) = (0, 6, 23);
 
@@ -59,8 +66,17 @@ struct Pending {
 pub struct VaultRuntime {
     /// This machine's own key (a phone's public key).
     own: std::sync::Mutex<Option<VaultKey>>,
-    /// Phones' keys as last seen (machine id → key), kept for offline phones.
+    /// The phones' keys this machine seals to (machine id → key), kept for
+    /// offline phones: the controller's list once there is one; before that,
+    /// the keys known from earlier versions.
     keys: std::sync::Mutex<BTreeMap<String, VaultKey>>,
+    /// The controller's newest list of phones (see [`crate::vault_recipients`]).
+    list: std::sync::Mutex<Option<SignedVaultRecipients>>,
+    /// Controller: keys the person here declined (machine id, key), not asked
+    /// about again until the daemon restarts.
+    declined: std::sync::Mutex<HashSet<(String, String)>>,
+    /// Controller: a question about a key is on screen.
+    asking: AtomicBool,
     requests: std::sync::Mutex<HashMap<String, Pending>>,
     answered: tokio::sync::Notify,
 }
@@ -75,9 +91,13 @@ impl VaultRuntime {
             .ok()
             .flatten()
             .unwrap_or_default();
+        let list = read_json::<SignedVaultRecipients>(&home.join(LIST_FILE))
+            .ok()
+            .flatten();
         Self {
             own: std::sync::Mutex::new(own),
             keys: std::sync::Mutex::new(keys),
+            list: std::sync::Mutex::new(list),
             ..Default::default()
         }
     }
@@ -167,37 +187,209 @@ impl Daemon {
 
     // MARK: Mac side
 
-    /// Phones' vault keys (members only), learning new ones from statuses.
+    /// Phones' keys (members only) that secrets are sealed to: the ones on the
+    /// controller's signed list. A key a member offers in its status counts
+    /// only once the controller has put it there (see
+    /// [`crate::vault_recipients`]), so no member can make itself a phone.
+    /// Until the controller's first list arrives, the keys this machine knew
+    /// before lists existed stay in use.
     pub(super) fn vault_phone_keys(&self) -> BTreeMap<MachineId, VaultKey> {
         let members: HashMap<String, MachineId> = self
             .member_ids()
             .into_iter()
             .map(|id| (id.to_string(), id))
             .collect();
-        let seen: Vec<(String, VaultKey)> = self
-            .peers
-            .read()
-            .unwrap()
-            .iter()
-            .filter_map(|(id, p)| Some((id.to_string(), p.status.as_ref()?.vault_key.clone()?)))
-            .collect();
+        let list = self.vault_list();
         let mut keys = self.vault.keys.lock().unwrap();
-        let mut changed = false;
-        for (id, key) in seen {
-            if keys.get(&id) != Some(&key) {
-                keys.insert(id, key);
-                changed = true;
-            }
+        let before = keys.clone();
+        if let Some(list) = list {
+            *keys = list
+                .recipients
+                .keys
+                .iter()
+                .map(|(id, key)| (id.to_string(), key.clone()))
+                .collect();
         }
-        let before = keys.len();
         keys.retain(|id, _| members.contains_key(id));
-        changed |= keys.len() != before;
-        if changed && let Err(err) = write_json(&self.paths.home.join("vault_keys.json"), &*keys) {
+        if *keys != before
+            && let Err(err) = write_json(&self.paths.home.join("vault_keys.json"), &*keys)
+        {
             warn!("vault: saving keys: {err:#}");
         }
         keys.iter()
             .filter_map(|(id, key)| Some((*members.get(id)?, key.clone())))
             .collect()
+    }
+
+    /// The controller's list of phones, if it is for this circle.
+    pub(super) fn vault_list(&self) -> Option<SignedVaultRecipients> {
+        let state = self.circle_state()?;
+        self.vault
+            .list
+            .lock()
+            .unwrap()
+            .clone()
+            .filter(|l| l.verify(&state).is_ok())
+    }
+
+    /// Take a newer list of phones from a peer's status.
+    pub(super) fn adopt_vault_list(&self, other: &SignedVaultRecipients) {
+        let Some(state) = self.circle_state() else {
+            return;
+        };
+        {
+            let mut current = self.vault.list.lock().unwrap();
+            if !SignedVaultRecipients::newer(current.as_ref(), other, &state) {
+                return;
+            }
+            *current = Some(other.clone());
+        }
+        if let Err(err) = write_json(&self.paths.home.join(LIST_FILE), other) {
+            warn!("vault: saving the list of phones: {err:#}");
+        }
+        info!(
+            "vault: the controller's list of phones (#{}) names {}",
+            other.recipients.seq,
+            other.recipients.keys.len()
+        );
+    }
+
+    /// Controller: sign `keys` as the circle's phones and keep the list.
+    fn vault_sign_list(&self, keys: BTreeMap<MachineId, VaultKey>) -> Result<()> {
+        let state = self.circle_state().context("not in a circle")?;
+        ensure!(
+            state.controller == self.id(),
+            "only the controller names the phones"
+        );
+        let seq = self
+            .vault
+            .list
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|l| l.recipients.seq)
+            .unwrap_or(0)
+            + 1;
+        let signed = SignedVaultRecipients::sign(
+            &self.key,
+            VaultRecipients {
+                circle_id: state.circle_id,
+                seq,
+                ts: now_secs(),
+                keys,
+            },
+        )?;
+        write_json(&self.paths.home.join(LIST_FILE), &signed)?;
+        *self.vault.list.lock().unwrap() = Some(signed);
+        self.gossip_wake.notify_waiters();
+        Ok(())
+    }
+
+    /// Controller, after a peer's status: start the list from the keys known
+    /// so far, and ask the person here about a key not on it yet.
+    pub(super) fn vault_review(self: &Arc<Self>) {
+        let Some(state) = self.circle_state() else {
+            return;
+        };
+        if state.controller != self.id() {
+            return;
+        }
+        if self.vault_list().is_none() {
+            // The keys this machine already sealed to (earlier versions took
+            // them from statuses) become the first list, without asking.
+            let keys: BTreeMap<MachineId, VaultKey> = self
+                .vault
+                .keys
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|(id, key)| Some((id.parse().ok()?, key.clone())))
+                .filter(|(id, _)| state.is_member(id))
+                .collect();
+            if let Err(err) = self.vault_sign_list(keys) {
+                warn!("vault: starting the list of phones: {err:#}");
+                return;
+            }
+        }
+        let list = self.vault_list();
+        let declined = self.vault.declined.lock().unwrap().clone();
+        let offered = self
+            .peers
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|(id, _)| state.is_member(id) && **id != self.id())
+            .filter_map(|(id, p)| {
+                let status = p.status.as_ref()?;
+                Some((*id, status.vault_key.clone()?, status.device_kind.clone()))
+            })
+            .find(|(id, key, _)| {
+                !list.as_ref().is_some_and(|l| l.allows(id, key))
+                    && !declined.contains(&(id.to_string(), key.public_key.clone()))
+            });
+        let Some((peer, key, kind)) = offered else {
+            return;
+        };
+        if self.vault.asking.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let me = self.clone();
+        tokio::spawn(async move {
+            if let Err(err) = me.vault_ask_recipient(peer, key, kind).await {
+                warn!("vault: {err:#}");
+            }
+            me.vault.asking.store(false, Ordering::SeqCst);
+        });
+    }
+
+    /// Controller: ask the person here whether `peer` may open secrets with
+    /// `key`, and put it on the list if so.
+    async fn vault_ask_recipient(
+        &self,
+        peer: MachineId,
+        key: VaultKey,
+        kind: String,
+    ) -> Result<()> {
+        let name = self.machine_name(&peer);
+        let replaces = self
+            .vault_list()
+            .is_some_and(|l| l.recipients.keys.contains_key(&peer));
+        let answer = self
+            .confirm_on_screen(
+                &format!("Let \"{name}\" open the vault's secrets?"),
+                &format!(
+                    "\"{name}\" ({}) offers {} vault key ({}). Secrets stored from now on are \
+                     sealed to it as well, so whoever holds it can read them. Allow only if this \
+                     is your phone and you just turned on the vault there or set it up again.",
+                    if kind == "mobile" {
+                        "a phone"
+                    } else {
+                        "not a phone"
+                    },
+                    if replaces { "a new" } else { "a" },
+                    key.id().unwrap_or_default(),
+                ),
+            )
+            .await;
+        if let Err(err) = answer {
+            self.vault
+                .declined
+                .lock()
+                .unwrap()
+                .insert((peer.to_string(), key.public_key.clone()));
+            bail!("{name}'s vault key was not added: {err:#}");
+        }
+        let mut keys = self
+            .vault_list()
+            .map(|l| l.recipients.keys)
+            .unwrap_or_default();
+        if same_key(keys.get(&peer), &key) {
+            return Ok(());
+        }
+        keys.insert(peer, key);
+        self.vault_sign_list(keys)?;
+        info!("vault: {name} may open secrets from now on");
+        Ok(())
     }
 
     /// The vault is part of the paid plans (official edition). `Err` says why not.

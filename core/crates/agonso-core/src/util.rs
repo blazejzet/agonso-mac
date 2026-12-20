@@ -228,7 +228,9 @@ pub fn user_shell() -> String {
 /// The login shell `/etc/passwd` names for this user (Linux).
 #[cfg(target_os = "linux")]
 fn passwd_shell() -> Option<String> {
-    let user = std::env::var("USER").ok().or_else(|| std::env::var("LOGNAME").ok())?;
+    let user = std::env::var("USER")
+        .ok()
+        .or_else(|| std::env::var("LOGNAME").ok())?;
     let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
     passwd
         .lines()
@@ -359,7 +361,6 @@ fn is_local_origin(origin: &str) -> bool {
     host == "localhost"
         || host == "127.0.0.1"
         || host.ends_with(".localhost")
-        || host.ends_with(".agonso")
 }
 
 #[cfg(test)]

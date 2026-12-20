@@ -196,6 +196,15 @@ pub struct Daemon {
     vault: vault_ext::VaultRuntime,
 }
 
+/// What leaving the circle did (see [`Daemon::leave_circle`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeaveOutcome {
+    /// The controller removed this machine (or this machine was it).
+    pub controller_told: bool,
+    /// The machine key was thrown away; the daemon restarts with a new one.
+    pub new_identity: bool,
+}
+
 /// Why [`Daemon::run`] returned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunOutcome {
@@ -721,7 +730,13 @@ impl Daemon {
     }
 
     /// Forget the circle on this machine (a non-controller leaving).
-    pub async fn leave_circle(&self) -> Result<()> {
+    ///
+    /// The others would otherwise keep this machine's key as a member's: the
+    /// controller is asked to remove it, and the key itself is thrown away
+    /// (a new one is made when the daemon starts again, at once where it can
+    /// restart itself), so whoever has this Mac next can't use it to reach
+    /// the circle, nor bring it into another one.
+    pub async fn leave_circle(self: &Arc<Self>) -> Result<LeaveOutcome> {
         let state = self
             .circle_state()
             .ok_or_else(|| anyhow!("not in a circle"))?;
@@ -729,16 +744,59 @@ impl Daemon {
             state.controller != self.id() || state.members.len() == 1,
             "the controller cannot leave while other machines are members; remove them first"
         );
+        let controller_told = if state.controller == self.id() {
+            true
+        } else {
+            let asked = tokio::time::timeout(
+                Duration::from_secs(10),
+                self.node.request(state.controller, &Request::LeaveCircle),
+            )
+            .await;
+            match asked {
+                Ok(Ok(Response::Ok)) => true,
+                Ok(Ok(other)) => {
+                    warn!("leaving: the controller did not remove this machine: {other:?}");
+                    false
+                }
+                Ok(Err(err)) => {
+                    warn!("leaving: could not reach the controller: {err:#}");
+                    false
+                }
+                Err(_) => {
+                    warn!("leaving: the controller did not answer");
+                    false
+                }
+            }
+        };
         *self.circle.write().unwrap() = None;
         self.save_circle()?;
         self.drop_non_members().await;
-        Ok(())
+        // Phones' and development daemons can't restart themselves: they keep
+        // their key until the next start would make one, which a removed file
+        // would do at a moment nobody expects.
+        let new_identity = self.updater.enabled();
+        if new_identity {
+            std::fs::remove_file(self.paths.secret_key())
+                .context("removing this machine's key")?;
+            info!("left the circle; restarting with a new machine key");
+            self.restart_after_reply();
+        } else {
+            info!("left the circle");
+        }
+        Ok(LeaveOutcome {
+            controller_told,
+            new_identity,
+        })
     }
 
     // ───────────────────────────── pairing ─────────────────────────────
 
     /// This machine joins a circle: allocate and display a code.
     pub async fn pair_host(self: &Arc<Self>) -> Result<PairingView> {
+        ensure!(
+            self.paths.secret_key().exists(),
+            "this machine left its circle and is starting again with a new key; try in a moment"
+        );
         if let Some(state) = self.circle_state() {
             ensure!(
                 state.members.len() <= 1,
@@ -762,7 +820,10 @@ impl Daemon {
         let task = tokio::spawn(async move {
             let identity = me.local_identity();
             let result = pairing
-                .complete(&identity, |joined| me.adopt_joined_circle(joined))
+                .complete(&identity, async |joined| {
+                    me.confirm_joining(joined).await?;
+                    me.adopt_joined_circle(joined)
+                })
                 .await;
             let state = match result {
                 Ok(joined) => {
@@ -795,6 +856,25 @@ impl Daemon {
             role: "host".into(),
             state,
         })
+    }
+
+    /// Whoever types a code first becomes the controller, so the person here
+    /// confirms which circle this is before it is stored: by name, and by the
+    /// check words their own controller showed when it added this machine.
+    async fn confirm_joining(&self, joined: &Joined) -> Result<()> {
+        self.confirm_on_screen(
+            &format!(
+                "Join \"{}\", controlled by \"{}\"?",
+                joined.circle_name, joined.controller_name
+            ),
+            &format!(
+                "Check words: {}\n\nYour controller showed the same words when you typed this \
+                 Mac's code there. If it showed other words, or said the code was already used, \
+                 someone else typed the code: click Cancel.",
+                joined.check
+            ),
+        )
+        .await
     }
 
     fn adopt_joined_circle(&self, joined: &Joined) -> Result<()> {
@@ -1115,7 +1195,10 @@ impl Daemon {
                 Err(err) => write_frame(&mut send, &Response::error(err)).await?,
             },
             Request::AgentStart(start) => {
-                let response = match self.check_remote_agents() {
+                let response = match self
+                    .check_remote_agents()
+                    .and_then(|_| self.check_remote_args(&peer, &start))
+                {
                     Ok(()) => match self.sessions.start(&start, peer) {
                         Ok(info) => Response::AgentStarted(info),
                         Err(err) => Response::error(format!("{err:#}")),
@@ -1127,6 +1210,7 @@ impl Daemon {
             Request::AgentStop { id } => {
                 let response = match self
                     .check_remote_agents()
+                    .and_then(|_| self.check_drives_session(&peer, &id))
                     .and_then(|_| self.sessions.stop(&id))
                 {
                     Ok(()) => Response::Ok,
@@ -1135,7 +1219,10 @@ impl Daemon {
                 write_frame(&mut send, &response).await?;
             }
             Request::AgentInput { id, data } => {
-                let result = match self.check_remote_agents() {
+                let result = match self
+                    .check_remote_agents()
+                    .and_then(|_| self.check_drives_session(&peer, &id))
+                {
                     Ok(()) => self.sessions.input(&id, data.as_bytes()).await,
                     Err(err) => Err(err),
                 };
@@ -1144,6 +1231,25 @@ impl Daemon {
                     Err(err) => Response::error(err),
                 };
                 write_frame(&mut send, &response).await?;
+            }
+            Request::LeaveCircle => {
+                let controller = self
+                    .circle_state()
+                    .is_some_and(|s| s.controller == self.id());
+                if !controller {
+                    let response = Response::error("this machine is not the circle's controller");
+                    write_frame(&mut send, &response).await?;
+                } else {
+                    // Answer first: removing it closes the connection.
+                    write_frame(&mut send, &Response::Ok).await?;
+                    let _ = send.finish();
+                    let _ = tokio::time::timeout(Duration::from_secs(5), send.stopped()).await;
+                    match self.remove_member(&peer.to_string()).await {
+                        Ok(()) => info!("{} left the circle", peer.fmt_short()),
+                        Err(err) => warn!("{} asked to leave: {err:#}", peer.fmt_short()),
+                    }
+                    return Ok(());
+                }
             }
             Request::RenameSelf { name } => {
                 let response = match self.circle_state() {
@@ -1311,10 +1417,13 @@ impl Daemon {
                 rows,
                 tail,
             } => {
-                let handle = self.check_remote_agents().and_then(|_| {
-                    self.sessions
-                        .attach_with(&id, cols, rows, tail.map(|t| t as usize))
-                });
+                let handle = self
+                    .check_remote_agents()
+                    .and_then(|_| self.check_drives_session(&peer, &id))
+                    .and_then(|_| {
+                        self.sessions
+                            .attach_with(&id, cols, rows, tail.map(|t| t as usize))
+                    });
                 match handle {
                     Ok(handle) => {
                         write_frame(&mut send, &Response::Ok).await?;
@@ -1350,6 +1459,43 @@ impl Daemon {
             self.config().machine_name
         );
         Ok(())
+    }
+
+    /// Arguments for the agent's command line come only from the controller:
+    /// from any other member they could turn the agent's own safeguards off
+    /// (`--dangerously-skip-permissions`, a settings file with hooks, ...).
+    fn check_remote_args(&self, peer: &MachineId, start: &StartAgent) -> Result<()> {
+        if start.args.is_empty() || self.circle_state().is_some_and(|s| s.controller == *peer) {
+            return Ok(());
+        }
+        bail!(
+            "{} takes command-line arguments for agents only from the circle's controller",
+            self.config().machine_name
+        )
+    }
+
+    /// Typing into, attaching to or stopping a session from another machine:
+    /// the machine that started it, the controller, the approvers named in
+    /// this machine's settings (`remote_approvers`) and phones may. Other
+    /// members can't drive sessions the user started here.
+    fn check_drives_session(&self, peer: &MachineId, id: &str) -> Result<()> {
+        let info = self.sessions.info(id)?;
+        let phone = self
+            .peers
+            .read()
+            .unwrap()
+            .get(peer)
+            .and_then(|p| p.status.as_ref())
+            .is_some_and(|s| s.device_kind == "mobile");
+        if info.started_by == *peer || phone || self.accepts_approvals_from(peer) {
+            return Ok(());
+        }
+        bail!(
+            "this session was not started by {}: only the machine that started it, the circle's \
+             controller and the approvers {} names may type into it",
+            self.machine_name(peer),
+            self.config().machine_name
+        )
     }
 
     fn mark_seen(&self, peer: MachineId) {
@@ -1419,6 +1565,7 @@ impl Daemon {
             } else {
                 Vec::new()
             },
+            vault_recipients: self.is_member(&peer).then(|| self.vault_list()).flatten(),
         };
         if fenced {
             status.services.clear();
@@ -1502,6 +1649,9 @@ impl Daemon {
         if let Some(isolation) = &status.isolation {
             self.adopt_isolation(isolation);
         }
+        if let Some(list) = &status.vault_recipients {
+            self.adopt_vault_list(list);
+        }
         let remote_len = status.circle_head.0;
         // A machine may only tell us where *it* is, not where others are.
         if status.addr.id == peer {
@@ -1521,6 +1671,7 @@ impl Daemon {
             info!("{} is online", self.machine_name(&peer));
             self.save_peers().await;
         }
+        self.vault_review();
 
         let local_len = self
             .circle

@@ -122,7 +122,10 @@ impl Daemon {
                 install.map(|i| format!("key from {}", i.dir.display())),
             ),
             (false, false, false) => ("none", None),
-            (true, true, _) => ("revoked", Some(format!("it refuses the key Agonso was given; {set_it}"))),
+            (true, true, _) => (
+                "revoked",
+                Some(format!("it refuses the key Agonso was given; {set_it}")),
+            ),
             (true, false, true) => (
                 "revoked",
                 Some(format!("it refuses the key of its installation; {set_it}")),
@@ -141,7 +144,11 @@ impl Daemon {
 
     /// Give Agonso the API key of a model server on this machine (DeepFellow
     /// Infra), or drop it (`None`). It stays on this machine.
-    pub async fn set_model_server_key(&self, server: &str, key: Option<String>) -> Result<ServerAccess> {
+    pub async fn set_model_server_key(
+        &self,
+        server: &str,
+        key: Option<String>,
+    ) -> Result<ServerAccess> {
         let key = key.map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
         let port = match self
             .detected_model_servers()

@@ -18,7 +18,7 @@ can be referred to by name, slug, full id, id prefix (≥ 6 chars) or `self`.
 | POST | `/v1/circle/pair/{job}/confirm` | `{accept}` → `PairingView` |
 | DELETE | `/v1/circle/members/{machine}` | remove a member (controller only) |
 | PATCH | `/v1/circle/members/{machine}` | `{name}` rename a member (controller only) |
-| POST | `/v1/circle/leave` | forget the circle on this machine |
+| POST | `/v1/circle/leave` | leave: ask the controller to remove this machine, forget the circle, restart with a new machine key → `{ok, controller_told, new_identity}` |
 | GET | `/v1/services` | → `ServicesView` (local, remote per machine, forwards, proxy port) |
 | POST | `/v1/services` | `ExposeRequest {name, port, protocol?, allow[]}` → `ServiceInfo`. `protocol`: `http`, `https`, `tcp`, `openai`; an `http` port that answers TLS is kept as `https` (0.6.23) |
 | DELETE | `/v1/services/{name}` | stop exposing |
@@ -98,7 +98,9 @@ of about two minutes; a refusal or no answer is an error):
 
 After a refusal further questions are declined for 30 seconds. On a Mac
 nobody sits at, set `"confirm_on_screen": false` in `config.json` by hand; no
-request can change that setting.
+request can change that setting. It counts only while nobody is logged in at
+the screen (Linux: no desktop session): any program of the user can edit
+`config.json`, so where a dialog can be shown, it is.
 
 An approval is for one content, not for a path: `POST /v1/workshop/approve`
 and `POST /v1/approvals` take `hash` (from `EntryView`, `ApprovalItem` or

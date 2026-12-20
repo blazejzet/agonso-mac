@@ -154,8 +154,7 @@ pub fn installed(home: &Path, server: &ServerCommand) -> bool {
                             .is_some_and(|hooks| {
                                 hooks.iter().any(|h| {
                                     is_ours(h, hook.mark)
-                                        && h.get("command").and_then(Value::as_str)
-                                            == Some(&wanted)
+                                        && h.get("command").and_then(Value::as_str) == Some(&wanted)
                                 })
                             })
                     })
@@ -183,7 +182,11 @@ pub fn upsert(home: &Path, server: &ServerCommand) -> Result<bool> {
             .entry(hook.event)
             .or_insert_with(|| Value::Array(Vec::new()));
         let Value::Array(groups) = groups else {
-            bail!("\"hooks.{}\" in {} is not a list", hook.event, path.display());
+            bail!(
+                "\"hooks.{}\" in {} is not a list",
+                hook.event,
+                path.display()
+            );
         };
         groups.push(json!({
             "hooks": [{

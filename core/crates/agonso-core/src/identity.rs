@@ -6,7 +6,7 @@
 
 use std::path::Path;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use iroh::SecretKey;
 
 use crate::util::write_private_atomic;
@@ -43,6 +43,14 @@ pub fn verify_hex(id: &crate::MachineId, context: &str, msg: &[u8], sig_hex: &st
         Ok(b) => b,
         Err(_) => bail!("signature must be 64 bytes"),
     };
+    // Only the spelling `sign_hex` writes. Signed entries are compared and
+    // hashed as text (the circle log's chain, workshop versions): the same
+    // signature in upper case would verify but chain differently, and a
+    // member could hand it out to freeze another machine's log.
+    ensure!(
+        hex::encode(bytes) == sig_hex,
+        "signature must be lower-case hex"
+    );
     let sig = iroh::Signature::from_bytes(&bytes);
     id.verify(&domain(context, msg), &sig)
         .map_err(|_| anyhow::anyhow!("invalid signature"))
@@ -70,5 +78,7 @@ mod tests {
         let sig = sign_hex(&a, "ctx", b"hello");
         verify_hex(&a.public(), "ctx", b"hello", &sig).unwrap();
         assert!(verify_hex(&a.public(), "other", b"hello", &sig).is_err());
+        // The same signature spelled differently is refused.
+        assert!(verify_hex(&a.public(), "ctx", b"hello", &sig.to_uppercase()).is_err());
     }
 }

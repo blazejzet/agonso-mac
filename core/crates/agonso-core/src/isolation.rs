@@ -81,7 +81,11 @@ impl SignedIsolation {
     }
 
     /// `other` is valid for `circle` and newer than `current`.
-    pub fn newer(current: Option<&SignedIsolation>, other: &SignedIsolation, circle: &CircleState) -> bool {
+    pub fn newer(
+        current: Option<&SignedIsolation>,
+        other: &SignedIsolation,
+        circle: &CircleState,
+    ) -> bool {
         other.verify(circle).is_ok()
             && current.is_none_or(|c| {
                 c.isolation.circle_id != circle.circle_id || other.isolation.seq > c.isolation.seq
@@ -97,6 +101,7 @@ pub fn passes(request: &Request) -> bool {
             | Request::Log
             | Request::Changed
             | Request::RenameSelf { .. }
+            | Request::LeaveCircle
             | Request::BoardPost { .. }
             | Request::BoardRead { .. }
             | Request::BoardApprove { .. }
@@ -141,8 +146,13 @@ mod tests {
     #[test]
     fn only_notes_pass() {
         assert!(passes(&Request::Status));
-        assert!(passes(&Request::BoardRead { since: 0, thread: None }));
-        assert!(!passes(&Request::Tcp { service: "ssh".into() }));
+        assert!(passes(&Request::BoardRead {
+            since: 0,
+            thread: None
+        }));
+        assert!(!passes(&Request::Tcp {
+            service: "ssh".into()
+        }));
         assert!(!passes(&Request::WorkshopManifest));
         assert!(!passes(&Request::GetConfig));
         assert!(!passes(&Request::ExternalList));

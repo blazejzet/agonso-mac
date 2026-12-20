@@ -282,8 +282,12 @@ async fn pair_confirm(
         };
         d.confirm_on_screen(
             &format!("Add \"{}\" to your circle?", request.name),
-            "That machine will see this circle's machines, their shared folders, services and \
-             workshop. Add it only if you typed its code yourself, just now.",
+            &format!(
+                "Check words: {}\n\nThat machine will see this circle's machines, their shared \
+                 folders, services and workshop. Add it only if you typed its code yourself, just \
+                 now. It shows the same check words before it joins.",
+                request.check
+            ),
         )
         .await?;
     }
@@ -313,8 +317,12 @@ async fn rename_member(
 }
 
 async fn leave(State(d): State<AppState>) -> ApiResult<serde_json::Value> {
-    d.leave_circle().await?;
-    Ok(Json(serde_json::json!({"ok": true})))
+    let outcome = d.leave_circle().await?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "controller_told": outcome.controller_told,
+        "new_identity": outcome.new_identity,
+    })))
 }
 
 async fn services(State(d): State<AppState>) -> Json<ServicesView> {

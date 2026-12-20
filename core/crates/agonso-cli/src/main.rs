@@ -765,8 +765,17 @@ async fn run(cli: Cli) -> Result<()> {
             println!("removed {machine} from the circle");
         }
         Command::Leave => {
-            let _: Value = client.post("/v1/circle/leave", &json!({})).await?;
+            let left: Value = client.post("/v1/circle/leave", &json!({})).await?;
             println!("left the circle");
+            if left["controller_told"] == json!(false) {
+                println!(
+                    "the controller could not be reached: remove this machine there too \
+                     (agonso remove <machine>)"
+                );
+            }
+            if left["new_identity"] == json!(true) {
+                println!("Agonso restarts with a new machine key");
+            }
         }
         Command::Expose {
             name,
@@ -1358,6 +1367,8 @@ async fn pair_host(client: &ControlClient, out: &output::Output) -> Result<()> {
             println!("      {code}");
             println!();
             println!("  The code works once and expires in 10 minutes. Waiting...");
+            println!("  Before joining, this Mac asks on its screen, with check words");
+            println!("  that your controller shows too.");
         }
     }
     loop {
@@ -1396,6 +1407,10 @@ async fn pair_guest(
         match &job.state {
             PairingState::AwaitingConfirmation { request } => {
                 let accept = yes || {
+                    if !request.check.is_empty() {
+                        println!("Check words: {}", request.check);
+                        println!("(the machine you add shows the same words before it joins)");
+                    }
                     print!(
                         "Add \"{}\" ({}, {}) to your circle? [y/N] ",
                         request.name,

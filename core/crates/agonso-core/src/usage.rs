@@ -410,10 +410,14 @@ pub async fn post_signed(
     body: Vec<u8>,
 ) -> Result<CircleUsageStatus, WorkerError> {
     // Only "not reached" moves on: what the Worker answers is final.
-    crate::mirrors::first_ok(url, |e: &WorkerError| e.status.is_none(), |url| {
-        let body = body.clone();
-        async move { post_signed_at(http, &url, key, body).await }
-    })
+    crate::mirrors::first_ok(
+        url,
+        |e: &WorkerError| e.status.is_none(),
+        |url| {
+            let body = body.clone();
+            async move { post_signed_at(http, &url, key, body).await }
+        },
+    )
     .await
 }
 

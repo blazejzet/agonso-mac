@@ -45,6 +45,24 @@ pub fn generate(nameplate: &str) -> String {
     format!("{nameplate}-{}-{}-{}", word(), word(), word())
 }
 
+/// Two words both sides of one pairing derive from its key exchange
+/// (`transcript`), shown on both screens. The new machine asks before it
+/// joins, with these words: when someone else typed its code first, the
+/// user's own controller was turned away ("code already used") and never
+/// showed them, so the mismatch is visible before anything is stored.
+pub fn check_words(transcript: &[u8; 32]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"agonso/pair-check/v1\0");
+    hasher.update(transcript);
+    let digest = hasher.finalize();
+    let pick = |i: usize| {
+        let n = u16::from_be_bytes([digest[i], digest[i + 1]]) as usize;
+        WORDS[n % WORDS.len()]
+    };
+    format!("{} {}", pick(0), pick(2))
+}
+
 /// Random 6-digit nameplate (never starting with 0, so it reads well).
 /// Six digits, so that holding or burning every nameplate on a rendezvous
 /// takes 900 000 connections, not 9 000.
@@ -94,6 +112,14 @@ mod tests {
         assert!(parse("482193-amber-tiger-maple").is_ok());
         assert!(parse("amber-tiger").is_err());
         assert!(parse("12a-amber-tiger").is_err());
+    }
+
+    #[test]
+    fn check_words_depend_on_the_exchange() {
+        let a = check_words(&[1; 32]);
+        assert_eq!(a, check_words(&[1; 32]));
+        assert_eq!(a.split(' ').count(), 2);
+        assert_ne!(a, check_words(&[2; 32]));
     }
 
     #[test]

@@ -22,27 +22,40 @@ impl Daemon {
 
         // Rendezvous (only needed while pairing).
         let rendezvous_problem = if config.rendezvous_url.trim().is_empty() {
-            Some("no rendezvous set — pairing needs one (agonso config set rendezvous-url …)".into())
+            Some(
+                "no rendezvous set — pairing needs one (agonso config set rendezvous-url …)".into(),
+            )
         } else {
             crate::edition::check_endpoint(&config.rendezvous_url)
                 .err()
                 .map(|e| format!("{e:#}"))
         };
         // The configured address, then its mirror; the one that answered is shown.
-        let base = config.rendezvous_url.trim().trim_end_matches('/').to_string();
+        let base = config
+            .rendezvous_url
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
         let reached = if rendezvous_problem.is_some() {
             None
         } else {
-            match reqwest::Client::builder().timeout(Duration::from_secs(5)).build() {
-                Ok(client) => crate::mirrors::first_ok(&base, |_| true, |base| {
-                    let client = client.clone();
-                    async move {
-                        match client.get(format!("{base}/healthz")).send().await {
-                            Ok(r) if r.status().is_success() => Ok(base),
-                            _ => Err(()),
+            match reqwest::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .build()
+            {
+                Ok(client) => crate::mirrors::first_ok(
+                    &base,
+                    |_| true,
+                    |base| {
+                        let client = client.clone();
+                        async move {
+                            match client.get(format!("{base}/healthz")).send().await {
+                                Ok(r) if r.status().is_success() => Ok(base),
+                                _ => Err(()),
+                            }
                         }
-                    }
-                })
+                    },
+                )
                 .await
                 .ok(),
                 Err(_) => None,

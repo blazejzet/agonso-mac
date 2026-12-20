@@ -121,7 +121,9 @@ mod linux {
     fn unit_path() -> Result<PathBuf> {
         let config = match std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
             Some(dir) => PathBuf::from(dir),
-            None => PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?).join(".config"),
+            None => {
+                PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?).join(".config")
+            }
         };
         Ok(config.join("systemd/user").join(UNIT))
     }
@@ -142,14 +144,20 @@ mod linux {
     fn quoted(value: &str) -> String {
         format!(
             "\"{}\"",
-            value.replace('\\', "\\\\").replace('"', "\\\"").replace('%', "%%")
+            value
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('%', "%%")
         )
     }
 
     pub(crate) fn unit_text(exe: &Path, log: &Path, home: Option<&str>) -> String {
         let mut env = String::from("Environment=AGONSO_SUPERVISED=1\n");
         if let Some(home) = home {
-            env.push_str(&format!("Environment={}\n", quoted(&format!("AGONSO_HOME={home}"))));
+            env.push_str(&format!(
+                "Environment={}\n",
+                quoted(&format!("AGONSO_HOME={home}"))
+            ));
         }
         format!(
             "[Unit]\n\

@@ -11,7 +11,8 @@
 //!  ── sealed HostHello{addr,name,proof} ────────────────────▶ verify proof,
 //!                                                              ask the user
 //!  ◀──────── sealed Welcome{signed circle log incl. AddMember, addr, proof} ─
-//!  verify log + proof, store circle
+//!  verify log + proof, ask the user (check words),
+//!  store circle
 //!  ── sealed HostAck ───────────────────────────────────────▶
 //! ```
 //!
@@ -45,6 +46,9 @@ const GUEST_PROOF: &str = "agonso/pair-proof/guest/v1";
 pub const CODE_LIFETIME: Duration = Duration::from_secs(10 * 60);
 /// How long the host waits for the controller's user to confirm.
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// How long the controller waits for the host's answer: the host asks its
+/// own user first (a dialog waits up to 90 s).
+const ACK_TIMEOUT: Duration = Duration::from_secs(150);
 const STEP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// What a machine says about itself during pairing.
@@ -63,6 +67,10 @@ pub struct JoinRequest {
     pub platform: String,
     pub version: String,
     pub addr: EndpointAddr,
+    /// Check words of this pairing ([`code::check_words`]); the joining
+    /// machine shows the same ones before it joins.
+    #[serde(default)]
+    pub check: String,
 }
 
 /// The circle the host joined.
@@ -73,6 +81,9 @@ pub struct Joined {
     pub controller: MachineId,
     pub controller_name: String,
     pub controller_addr: EndpointAddr,
+    /// Check words of this pairing, as the controller showed them.
+    #[serde(default)]
+    pub check: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -140,11 +151,12 @@ impl HostPairing {
     }
 
     /// Wait for the controller, prove our identity, verify and accept the
-    /// circle. `accept` persists the circle; if it fails, pairing fails.
+    /// circle. `accept` asks the user and persists the circle; if it fails,
+    /// pairing fails and the controller is told why.
     pub async fn complete(
         mut self,
         me: &LocalIdentity,
-        accept: impl FnOnce(&Joined) -> Result<()>,
+        accept: impl AsyncFnOnce(&Joined) -> Result<()>,
     ) -> Result<Joined> {
         let result = self.run(me, accept).await;
         self.mailbox.close().await;
@@ -154,7 +166,7 @@ impl HostPairing {
     async fn run(
         &mut self,
         me: &LocalIdentity,
-        accept: impl FnOnce(&Joined) -> Result<()>,
+        accept: impl AsyncFnOnce(&Joined) -> Result<()>,
     ) -> Result<Joined> {
         let inbound = expect_pake(self.mailbox.recv(CODE_LIFETIME).await?)?;
         let pake = std::mem::replace(&mut self.pake, Pake::start(""));
@@ -181,7 +193,7 @@ impl HostPairing {
             GuestReply::Rejected { reason } => bail!("the controller declined: {reason}"),
         };
 
-        let verdict = (|| -> Result<Joined> {
+        let verdict = async {
             verify_hex(&addr.id, GUEST_PROOF, &channel.transcript, &proof)
                 .context("controller failed to prove its identity")?;
             let state = circle.verify().context("received an invalid circle log")?;
@@ -204,10 +216,12 @@ impl HostPairing {
                 controller: state.controller,
                 controller_name,
                 controller_addr: addr.clone(),
+                check: code::check_words(&channel.transcript),
             };
-            accept(&joined)?;
-            Ok(joined)
-        })();
+            accept(&joined).await?;
+            Ok::<_, anyhow::Error>(joined)
+        }
+        .await;
 
         let ack = HostAck {
             ok: verdict.is_ok(),
@@ -255,6 +269,7 @@ impl GuestPairing {
             platform: crate::net::sanitize::clean_line(&hello.platform, 32),
             version: crate::net::sanitize::clean_line(&hello.version, 32),
             addr: hello.addr,
+            check: code::check_words(&channel.transcript),
         };
         Ok(Self {
             mailbox,
@@ -275,7 +290,7 @@ impl GuestPairing {
             };
             send_sealed(&mut self.mailbox, &mut self.channel, &welcome).await?;
             let ack: HostAck =
-                recv_sealed(&mut self.mailbox, &mut self.channel, STEP_TIMEOUT).await?;
+                recv_sealed(&mut self.mailbox, &mut self.channel, ACK_TIMEOUT).await?;
             if !ack.ok {
                 bail!(
                     "the machine refused to join: {}",

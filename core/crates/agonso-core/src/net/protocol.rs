@@ -62,6 +62,9 @@ pub enum Request {
     },
     /// Ask the controller to record a new name for the requesting machine. → `Ok`
     RenameSelf { name: String },
+    /// Ask the controller to remove the requesting machine from the circle
+    /// (it is leaving). → `Ok`, then the connection closes.
+    LeaveCircle,
     /// Approve a workshop file on the responder (controller or allowed approvers only). → `Ok`
     /// `hash`: the content the approver read (required; older senders omit it).
     WorkshopApprove {
@@ -281,6 +284,10 @@ pub struct PeerStatus {
     /// The peer's requests for secrets that the requester can open.
     #[serde(default)]
     pub vault_requests: Vec<VaultRequestInfo>,
+    /// The controller's newest list of phones that may open secrets (see
+    /// [`crate::vault_recipients`]); every machine passes it on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_recipients: Option<crate::vault_recipients::SignedVaultRecipients>,
 }
 
 /// A machine asks for a secret from the vault (see [`crate::vault`]).
@@ -399,6 +406,7 @@ mod tests {
             board_only: false,
             push: None,
             vault_key: None,
+            vault_recipients: None,
             vault_requests: vec![],
         };
         let json = serde_json::to_vec(&Response::Status(Box::new(status))).unwrap();

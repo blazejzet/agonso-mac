@@ -53,8 +53,7 @@ impl Daemon {
     /// The summary for a status reply to `peer`, if it may see it.
     pub(super) async fn activity_for(&self, peer: &MachineId) -> Option<MachineActivity> {
         let config = self.config();
-        if !config.share_activity_with_circle || !config.agents_enabled || !self.is_member(peer)
-        {
+        if !config.share_activity_with_circle || !config.agents_enabled || !self.is_member(peer) {
             return None;
         }
         Some(self.activity_local().await)

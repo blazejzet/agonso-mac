@@ -224,7 +224,10 @@ impl Board {
         let Some(note) = notes.iter_mut().find(|n| n.id == id) else {
             bail!("there is no note '{id}' on this board");
         };
-        ensure!(note.kind != NoteKind::Reply, "an answer has no state of its own");
+        ensure!(
+            note.kind != NoteKind::Reply,
+            "an answer has no state of its own"
+        );
         note.state = state;
         note.updated_at = now;
         let note = note.clone();
@@ -239,7 +242,10 @@ impl Board {
         let Some(note) = notes.iter_mut().find(|n| n.id == id) else {
             bail!("there is no note '{id}' on this board");
         };
-        ensure!(note.state == NoteState::Asking, "note '{id}' doesn't wait for approval");
+        ensure!(
+            note.state == NoteState::Asking,
+            "note '{id}' doesn't wait for approval"
+        );
         if approve {
             note.state = NoteState::Open;
             note.approved_by = Some(by);
@@ -259,9 +265,7 @@ impl Board {
         let mut out: Vec<Note> = notes
             .iter()
             .filter(|n| n.updated_at >= since)
-            .filter(|n| {
-                thread.is_none_or(|t| n.id == t || n.reply_to.as_deref() == Some(t))
-            })
+            .filter(|n| thread.is_none_or(|t| n.id == t || n.reply_to.as_deref() == Some(t)))
             .cloned()
             .collect();
         out.sort_by_key(|n| (n.created_at, n.id.clone()));
@@ -305,7 +309,8 @@ fn prune(notes: &mut Vec<Note>) {
             .filter(|n| n.kind != NoteKind::Reply && n.state.is_finished())
             .min_by_key(|n| n.updated_at)
             .map(|n| n.id.clone());
-        let root = finished.unwrap_or_else(|| notes[0].reply_to.clone().unwrap_or(notes[0].id.clone()));
+        let root =
+            finished.unwrap_or_else(|| notes[0].reply_to.clone().unwrap_or(notes[0].id.clone()));
         let before = notes.len();
         notes.retain(|n| n.id != root && n.reply_to.as_deref() != Some(root.as_str()));
         if notes.len() == before {
@@ -347,7 +352,10 @@ pub fn render(notes: &[Note], now: u64, name: impl Fn(&MachineId) -> String) -> 
     let ids: std::collections::HashSet<&str> = notes.iter().map(|n| n.id.as_str()).collect();
     for note in notes.iter().filter(|n| n.kind != NoteKind::Reply) {
         line(&mut out, note, "");
-        for reply in notes.iter().filter(|n| n.reply_to.as_deref() == Some(note.id.as_str())) {
+        for reply in notes
+            .iter()
+            .filter(|n| n.reply_to.as_deref() == Some(note.id.as_str()))
+        {
             line(&mut out, reply, "  ↳ ");
         }
     }
@@ -405,7 +413,10 @@ pub fn sanitize_notes(notes: &mut Vec<Note>) {
         note.agent = note.agent.take().filter(|a| is_token(a) && a.len() <= 40);
         is_token(&note.id)
             && note.id.len() <= 32
-            && note.reply_to.as_deref().is_none_or(|r| is_token(r) && r.len() <= 32)
+            && note
+                .reply_to
+                .as_deref()
+                .is_none_or(|r| is_token(r) && r.len() <= 32)
     });
 }
 
@@ -416,7 +427,10 @@ pub fn sanitize_summary(summary: &mut BoardSummary) {
         note.agent = note.agent.take().filter(|a| is_token(a) && a.len() <= 40);
         is_token(&note.id)
             && note.id.len() <= 32
-            && note.reply_to.as_deref().is_none_or(|r| is_token(r) && r.len() <= 32)
+            && note
+                .reply_to
+                .as_deref()
+                .is_none_or(|r| is_token(r) && r.len() <= 32)
     });
 }
 
@@ -446,7 +460,9 @@ mod tests {
     #[test]
     fn notes_answers_and_states() {
         let (dir, board) = board();
-        let task = board.post(machine(1), new(NoteKind::Task, "build the shop"), 10).unwrap();
+        let task = board
+            .post(machine(1), new(NoteKind::Task, "build the shop"), 10)
+            .unwrap();
         assert_eq!(task.kind, NoteKind::Task);
         let mut answer = new(NoteKind::Thread, "on it\u{200B}");
         answer.reply_to = Some(task.id.clone());
@@ -471,7 +487,9 @@ mod tests {
     #[test]
     fn a_note_waits_for_approval() {
         let (_dir, board) = board();
-        let task = board.post(machine(1), new(NoteKind::Task, "deploy"), 10).unwrap();
+        let task = board
+            .post(machine(1), new(NoteKind::Task, "deploy"), 10)
+            .unwrap();
         // Only a note that asks can be approved.
         assert!(board.approve(&task.id, machine(9), true, 11).is_err());
         board.mark(&task.id, NoteState::Asking, 11).unwrap();
@@ -480,7 +498,9 @@ mod tests {
         assert_eq!(approved.approved_by, Some(machine(9)));
         assert!(board.approve(&task.id, machine(9), true, 13).is_err());
 
-        let other = board.post(machine(1), new(NoteKind::Question, "rm -rf?"), 20).unwrap();
+        let other = board
+            .post(machine(1), new(NoteKind::Question, "rm -rf?"), 20)
+            .unwrap();
         board.mark(&other.id, NoteState::Asking, 21).unwrap();
         let declined = board.approve(&other.id, machine(9), false, 22).unwrap();
         assert_eq!(declined.state, NoteState::Closed);
@@ -490,24 +510,50 @@ mod tests {
     #[test]
     fn refuses_what_is_not_a_note() {
         let (_dir, board) = board();
-        assert!(board.post(machine(1), new(NoteKind::Task, "  "), 1).is_err());
-        assert!(board.post(machine(1), new(NoteKind::Reply, "hi"), 1).is_err());
+        assert!(
+            board
+                .post(machine(1), new(NoteKind::Task, "  "), 1)
+                .is_err()
+        );
+        assert!(
+            board
+                .post(machine(1), new(NoteKind::Reply, "hi"), 1)
+                .is_err()
+        );
         let mut orphan = new(NoteKind::Reply, "hi");
         orphan.reply_to = Some("nothere".into());
         assert!(board.post(machine(1), orphan, 1).is_err());
         let long = "x".repeat(MAX_TEXT + 1);
-        assert!(board.post(machine(1), new(NoteKind::Task, &long), 1).is_err());
+        assert!(
+            board
+                .post(machine(1), new(NoteKind::Task, &long), 1)
+                .is_err()
+        );
     }
 
     #[test]
     fn one_machine_cannot_flood_it() {
         let (_dir, board) = board();
         for i in 0..PER_MINUTE {
-            board.post(machine(1), new(NoteKind::Thread, &format!("n{i}")), 100).unwrap();
+            board
+                .post(machine(1), new(NoteKind::Thread, &format!("n{i}")), 100)
+                .unwrap();
         }
-        assert!(board.post(machine(1), new(NoteKind::Thread, "more"), 110).is_err());
-        assert!(board.post(machine(2), new(NoteKind::Thread, "other"), 110).is_ok());
-        assert!(board.post(machine(1), new(NoteKind::Thread, "later"), 161).is_ok());
+        assert!(
+            board
+                .post(machine(1), new(NoteKind::Thread, "more"), 110)
+                .is_err()
+        );
+        assert!(
+            board
+                .post(machine(2), new(NoteKind::Thread, "other"), 110)
+                .is_ok()
+        );
+        assert!(
+            board
+                .post(machine(1), new(NoteKind::Thread, "later"), 161)
+                .is_ok()
+        );
     }
 
     #[test]
@@ -520,7 +566,11 @@ mod tests {
                 agent: None,
                 reply_to: None,
                 text: "t".into(),
-                state: if i == 500 { NoteState::Done } else { NoteState::Open },
+                state: if i == 500 {
+                    NoteState::Done
+                } else {
+                    NoteState::Open
+                },
                 replies: 0,
                 created_at: i as u64,
                 updated_at: i as u64,

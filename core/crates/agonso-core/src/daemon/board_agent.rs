@@ -53,12 +53,22 @@ impl Daemon {
             return Ok(());
         }
         let notes = self.board.list(0, None);
-        let waiting = |n: &&Note| matches!(n.kind, NoteKind::Task | NoteKind::Question) && n.state == NoteState::Open;
+        let waiting = |n: &&Note| {
+            matches!(n.kind, NoteKind::Task | NoteKind::Question) && n.state == NoteState::Open
+        };
         // New notes ask for approval first, where that is wanted.
         if config.board_ask_first {
-            for note in notes.iter().filter(waiting).filter(|n| n.approved_by.is_none()) {
+            for note in notes
+                .iter()
+                .filter(waiting)
+                .filter(|n| n.approved_by.is_none())
+            {
                 self.board.mark(&note.id, NoteState::Asking, now_secs())?;
-                info!("board: note {} from {} waits for approval", note.id, self.machine_name(&note.author));
+                info!(
+                    "board: note {} from {} waits for approval",
+                    note.id,
+                    self.machine_name(&note.author)
+                );
                 self.board_changed.notify_waiters();
             }
         }
@@ -86,11 +96,21 @@ impl Daemon {
         self.board_changed.notify_waiters();
         match self.sessions.start(&start, self.id()) {
             Ok(session) => {
-                info!("board: {agent} took note {} (session {})", note.id, session.id);
-                self.board_runs.0.lock().unwrap().insert(note.id.clone(), session.id);
+                info!(
+                    "board: {agent} took note {} (session {})",
+                    note.id, session.id
+                );
+                self.board_runs
+                    .0
+                    .lock()
+                    .unwrap()
+                    .insert(note.id.clone(), session.id);
             }
             Err(err) => {
-                self.board_answer(&note.id, &format!("The board's agent ({agent}) could not start here: {err:#}"))?;
+                self.board_answer(
+                    &note.id,
+                    &format!("The board's agent ({agent}) could not start here: {err:#}"),
+                )?;
                 self.board.mark(&note.id, NoteState::Closed, now_secs())?;
                 self.board_changed.notify_waiters();
             }
@@ -118,7 +138,9 @@ impl Daemon {
         for (note_id, _) in ended {
             self.board_runs.0.lock().unwrap().remove(&note_id);
             let thread = self.board.list(0, Some(&note_id));
-            let Some(note) = thread.iter().find(|n| n.id == note_id) else { continue };
+            let Some(note) = thread.iter().find(|n| n.id == note_id) else {
+                continue;
+            };
             if note.state != NoteState::Taken {
                 continue; // the agent marked it itself
             }
@@ -128,7 +150,10 @@ impl Daemon {
             if answered {
                 self.board.mark(&note_id, NoteState::Done, now_secs())?;
             } else {
-                self.board_answer(&note_id, "The board's agent finished its session without answering.")?;
+                self.board_answer(
+                    &note_id,
+                    "The board's agent finished its session without answering.",
+                )?;
                 self.board.mark(&note_id, NoteState::Closed, now_secs())?;
             }
             self.board_changed.notify_waiters();
@@ -158,13 +183,18 @@ impl Daemon {
                 .context("no home folder")?
                 .join("Agonso Board"),
         };
-        std::fs::create_dir_all(&folder).with_context(|| format!("creating {}", folder.display()))?;
+        std::fs::create_dir_all(&folder)
+            .with_context(|| format!("creating {}", folder.display()))?;
         Ok(folder)
     }
 
     /// The agent's task: the note, and how to answer it.
     fn board_prompt(&self, note: &Note) -> String {
-        let what = if note.kind == NoteKind::Question { "question" } else { "task" };
+        let what = if note.kind == NoteKind::Question {
+            "question"
+        } else {
+            "task"
+        };
         let from = match &note.agent {
             Some(agent) => format!("{} ({agent})", self.machine_name(&note.author)),
             None => self.machine_name(&note.author),

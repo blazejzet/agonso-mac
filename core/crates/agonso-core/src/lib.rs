@@ -59,6 +59,7 @@ pub mod updates;
 pub mod usage;
 pub mod util;
 pub mod vault;
+pub mod vault_recipients;
 pub mod workshop;
 
 /// Version of this library, reported to peers and to the control API.

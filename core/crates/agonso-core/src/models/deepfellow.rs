@@ -111,7 +111,11 @@ pub async fn identify(port: u16) -> bool {
         Some(body.as_str() == Some("OK"))
     };
     let openapi = async {
-        let response = client.get(format!("{base}/openapi.json")).send().await.ok()?;
+        let response = client
+            .get(format!("{base}/openapi.json"))
+            .send()
+            .await
+            .ok()?;
         let body: serde_json::Value = response.json().await.ok()?;
         Some(looks_like_infra(&body))
     };
@@ -148,15 +152,29 @@ mod tests {
         assert_eq!(install.api_key.as_deref(), Some("from-env"));
 
         // A newer Infra keeps it in its own configuration, which wins.
-        std::fs::write(dir.join("storage/config.json"), r#"{"schema_version":1,"config":{"infra_api_key":"from-storage"}}"#)
-            .unwrap();
-        assert_eq!(find_install(home.path()).unwrap().api_key.as_deref(), Some("from-storage"));
+        std::fs::write(
+            dir.join("storage/config.json"),
+            r#"{"schema_version":1,"config":{"infra_api_key":"from-storage"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            find_install(home.path()).unwrap().api_key.as_deref(),
+            Some("from-storage")
+        );
 
         // Storage elsewhere (DF_INFRA_STORAGE_DIR), port by default.
         let elsewhere = home.path().join("df-storage");
         std::fs::create_dir_all(&elsewhere).unwrap();
-        std::fs::write(elsewhere.join("config.json"), r#"{"infra_api_key":"elsewhere"}"#).unwrap();
-        std::fs::write(dir.join(".env"), format!("DF_INFRA_STORAGE_DIR={}\n", elsewhere.display())).unwrap();
+        std::fs::write(
+            elsewhere.join("config.json"),
+            r#"{"infra_api_key":"elsewhere"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(".env"),
+            format!("DF_INFRA_STORAGE_DIR={}\n", elsewhere.display()),
+        )
+        .unwrap();
         let install = find_install(home.path()).unwrap();
         assert_eq!(install.port, DEFAULT_PORT);
         assert_eq!(install.api_key.as_deref(), Some("elsewhere"));

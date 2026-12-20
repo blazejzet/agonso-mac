@@ -105,7 +105,7 @@ impl Daemon {
     }
 
     /// Request a restart a moment from now, so a pending HTTP reply still goes out.
-    fn restart_after_reply(self: &Arc<Self>) {
+    pub(super) fn restart_after_reply(self: &Arc<Self>) {
         if !self.updater.enabled() {
             // Embedded daemons (phones) are restarted by their app.
             return;
