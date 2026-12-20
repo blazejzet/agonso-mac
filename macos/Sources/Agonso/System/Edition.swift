@@ -12,6 +12,8 @@ enum Edition {
     static let downloadPage = URL(string: "https://github.com/blazejzet/agonso-mac")!
     /// Not shown in this edition (no relay plans); kept so the shared views compile.
     static let plansURL = URL(string: "https://github.com/blazejzet/agonso-mac#relay")!
+    /// No plans in this edition: nothing to fetch.
+    static let plansAPI: URL? = nil
     /// Not shown in this edition (no relay plans); kept so the shared views compile.
     static let appStoreURL = URL(string: "https://github.com/blazejzet/agonso-mac")!
     /// Placeholder of the rendezvous field in Settings.

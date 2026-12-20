@@ -158,3 +158,50 @@ enum UsageFormat {
         return "\(rounded) \(unit)"
     }
 }
+
+/// Response of the Worker's `GET /v1/plans`: every plan with its current monthly allowance.
+struct PublishedPlans: Decodable, Sendable, Hashable {
+    struct Plan: Decodable, Sendable, Hashable {
+        var id: String
+        var name: String?
+        var limitBytes: UInt64?
+    }
+
+    var plans: [Plan]
+
+    /// Allowances as shown when the Worker cannot be reached (its defaults).
+    static let fallback = PublishedPlans(plans: [
+        Plan(id: "free", name: "Free", limitBytes: 10_000_000_000),
+        Plan(id: "tier1", name: "Tier 1", limitBytes: 100_000_000_000),
+        Plan(id: "tier3", name: "Tier 3", limitBytes: 1_000_000_000_000),
+    ])
+}
+
+/// Fetches `GET /v1/plans` from Agonso's Worker, at most every few minutes, so the app shows
+/// the limits the Worker enforces instead of numbers compiled in.
+actor PlansFeed {
+    static let shared = PlansFeed()
+
+    private var cached: (plans: PublishedPlans, at: Date)?
+    private let maxAge: TimeInterval = 600
+
+    /// The current plans, or `nil` when they cannot be loaded (or the edition has none).
+    func load() async -> PublishedPlans? {
+        if let cached, Date().timeIntervalSince(cached.at) < maxAge { return cached.plans }
+        guard let url = Edition.plansAPI else { return nil }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard (response as? HTTPURLResponse)?.statusCode == 200 else { return cached?.plans }
+            let decoder = JSONDecoder()
+            decoder.keyDecodingStrategy = .convertFromSnakeCase
+            let plans = try decoder.decode(PublishedPlans.self, from: data)
+            guard !plans.plans.isEmpty else { return cached?.plans }
+            cached = (plans, Date())
+            return plans
+        } catch {
+            return cached?.plans
+        }
+    }
+}

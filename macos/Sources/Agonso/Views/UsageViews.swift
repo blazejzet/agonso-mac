@@ -222,6 +222,8 @@ struct UpgradeButton: View {
 }
 
 private struct UpgradeInfo: View {
+    @State private var plans = PublishedPlans.fallback
+
     var body: some View {
         VStack(alignment: .leading, spacing: DS.Space.m) {
             Label("Get more relay traffic", systemImage: "iphone").font(.dsPageTitle)
@@ -230,11 +232,14 @@ private struct UpgradeInfo: View {
                 .font(.dsBody)
                 .fixedSize(horizontal: false, vertical: true)
             VStack(alignment: .leading, spacing: DS.Space.xxs) {
-                InfoRow(label: "Free", value: "10 GB a month", labelWidth: 60)
-                InfoRow(label: "Tier 1", value: "100 GB a month", labelWidth: 60)
-                InfoRow(label: "Tier 3", value: "1 TB a month", labelWidth: 60)
+                ForEach(plans.plans, id: \.id) { plan in
+                    InfoRow(label: plan.name ?? plan.id,
+                            value: plan.limitBytes.map { "\(UsageFormat.bytes($0)) a month" } ?? "—",
+                            labelWidth: 60)
+                }
             }
             .dsWell()
+            .task { if let current = await PlansFeed.shared.load() { plans = current } }
             Text("Direct connections between your devices are always free and unlimited.").dsDetail()
             HStack {
                 Button("Compare Plans") { SystemActions.open(AppModel.plansURL) }

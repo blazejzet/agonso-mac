@@ -91,6 +91,12 @@ extension SelfTest {
         usageExpect(UsageFormat.speed(bytesPerSecond: 125_000) == "1 Mb/s", "throttle speed 125000 B/s = 1 Mb/s")
         usageExpect(UsageFormat.speed(bytesPerSecond: 62_500) == "500 kb/s", "throttle speed 62500 B/s = 500 kb/s")
         usageExpect(UsageFormat.bytes(10_000_000_000) == "10 GB", "10^10 bytes = 10 GB (\(UsageFormat.bytes(10_000_000_000)))")
+        let plansJSON = #"{"plans":[{"id":"free","name":"Free","rank":0,"limit_bytes":2000000000,"products":[]},{"id":"tier3","name":"Tier 3","rank":3,"limit_bytes":200000000000,"products":[{"id":"x","price_eur":9.99,"period_months":1}]}],"over_limit_policy":"throttle","throttle_bps":125000,"warning_ratio":0.8}"#
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let published = try? decoder.decode(PublishedPlans.self, from: Data(plansJSON.utf8))
+        usageExpect(published?.plans.map(\.id) == ["free", "tier3"] && published?.plans.last?.limitBytes == 200_000_000_000,
+                    "decode GET /v1/plans")
     }
 
     /// `GET /v1/usage` against the running daemon (read only; the refresh POST reports to the Worker).
