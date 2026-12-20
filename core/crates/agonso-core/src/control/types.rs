@@ -128,6 +128,14 @@ pub enum PairingState {
     AwaitingConfirmation {
         request: JoinRequest,
     },
+    /// Host, on the iPhone (its app asks; Macs ask in a dialog): the circle
+    /// to join, its controller and the check words the controller showed.
+    /// Answered with `POST /v1/circle/pair/{job}/confirm`.
+    ConfirmingJoin {
+        circle_name: String,
+        controller_name: String,
+        check: String,
+    },
     /// Host: joined a circle. Guest: machine added.
     Done {
         circle_name: String,

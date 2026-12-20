@@ -111,7 +111,8 @@ const RECENTLY_SEEN_SECS: u64 = 30;
 
 #[allow(clippy::large_enum_variant)] // one per pairing job; boxing adds nothing
 enum PairingSlot {
-    Host,
+    /// Joining; on the iPhone, where its app asks, the answer is sent here.
+    Host(Option<tokio::sync::oneshot::Sender<bool>>),
     Guest(Option<GuestPairing>),
 }
 
@@ -821,7 +822,7 @@ impl Daemon {
             let identity = me.local_identity();
             let result = pairing
                 .complete(&identity, async |joined| {
-                    me.confirm_joining(joined).await?;
+                    me.confirm_joining(&job_id, joined).await?;
                     me.adopt_joined_circle(joined)
                 })
                 .await;
@@ -847,7 +848,7 @@ impl Daemon {
             PairingJob {
                 role: "host",
                 state: state.clone(),
-                slot: PairingSlot::Host,
+                slot: PairingSlot::Host(None),
                 task: Some(task),
             },
         );
@@ -861,7 +862,10 @@ impl Daemon {
     /// Whoever types a code first becomes the controller, so the person here
     /// confirms which circle this is before it is stored: by name, and by the
     /// check words their own controller showed when it added this machine.
-    async fn confirm_joining(&self, joined: &Joined) -> Result<()> {
+    async fn confirm_joining(&self, job_id: &str, joined: &Joined) -> Result<()> {
+        if cfg!(target_os = "ios") {
+            return self.app_confirms_joining(job_id, joined).await;
+        }
         self.confirm_on_screen(
             &format!(
                 "Join \"{}\", controlled by \"{}\"?",
@@ -875,6 +879,30 @@ impl Daemon {
             ),
         )
         .await
+    }
+
+    /// The iPhone app asks in its own UI: the job waits in `confirming_join`
+    /// for `POST /v1/circle/pair/{job}/confirm`.
+    async fn app_confirms_joining(&self, job_id: &str, joined: &Joined) -> Result<()> {
+        let (answer, answered) = tokio::sync::oneshot::channel();
+        {
+            let mut jobs = self.pairings.lock().unwrap();
+            let job = jobs
+                .get_mut(job_id)
+                .ok_or_else(|| anyhow!("the pairing was cancelled"))?;
+            job.slot = PairingSlot::Host(Some(answer));
+            job.state = PairingState::ConfirmingJoin {
+                circle_name: joined.circle_name.clone(),
+                controller_name: joined.controller_name.clone(),
+                check: joined.check.clone(),
+            };
+        }
+        // The controller waits 150 s for the answer.
+        match tokio::time::timeout(Duration::from_secs(120), answered).await {
+            Ok(Ok(true)) => Ok(()),
+            Ok(Ok(false)) => bail!("declined on this iPhone"),
+            _ => bail!("nobody answered on this iPhone in time"),
+        }
     }
 
     fn adopt_joined_circle(&self, joined: &Joined) -> Result<()> {
@@ -962,7 +990,15 @@ impl Daemon {
                 PairingSlot::Guest(slot) => {
                     slot.take().ok_or_else(|| anyhow!("nothing to confirm"))?
                 }
-                PairingSlot::Host => bail!("nothing to confirm on this side"),
+                PairingSlot::Host(answer) => {
+                    let answer = answer.take().ok_or_else(|| anyhow!("nothing to confirm"))?;
+                    if accept {
+                        job.state = PairingState::Connecting;
+                    }
+                    let _ = answer.send(accept);
+                    drop(jobs);
+                    return self.pairing(job_id);
+                }
             }
         };
         if !accept {
@@ -1040,7 +1076,7 @@ impl Daemon {
         if let Some(task) = job.task.take() {
             task.abort();
         }
-        job.slot = PairingSlot::Host;
+        job.slot = PairingSlot::Host(None);
         job.state = PairingState::Cancelled;
         Ok(())
     }

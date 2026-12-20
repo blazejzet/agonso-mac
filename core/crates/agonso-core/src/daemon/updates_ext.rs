@@ -93,7 +93,8 @@ impl Daemon {
                     *expires_at > crate::util::now_secs()
                 }
                 crate::control::types::PairingState::Connecting
-                | crate::control::types::PairingState::AwaitingConfirmation { .. } => true,
+                | crate::control::types::PairingState::AwaitingConfirmation { .. }
+                | crate::control::types::PairingState::ConfirmingJoin { .. } => true,
                 _ => false,
             });
         if pairing {

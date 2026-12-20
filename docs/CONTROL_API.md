@@ -13,9 +13,9 @@ can be referred to by name, slug, full id, id prefix (≥ 6 chars) or `self`.
 | GET | `/v1/status` | → `StatusView` (this machine, circle members with online/connection) |
 | POST | `/v1/circle/pair/host` | → `PairingView` (`showing_code`) — this machine joins a circle |
 | POST | `/v1/circle/pair/guest` | `{code}` → `PairingView` (`connecting`) — this machine adds another |
-| GET | `/v1/circle/pair/{job}` | → `PairingView` (`awaiting_confirmation` / `done` / `failed` / `cancelled`) |
+| GET | `/v1/circle/pair/{job}` | → `PairingView` (`awaiting_confirmation` / `confirming_join` / `done` / `failed` / `cancelled`); `confirming_join` (iPhone only, `{circle_name, controller_name, check}`): the app asks its user, Macs ask in a dialog |
 | DELETE | `/v1/circle/pair/{job}` | cancel |
-| POST | `/v1/circle/pair/{job}/confirm` | `{accept}` → `PairingView` |
+| POST | `/v1/circle/pair/{job}/confirm` | `{accept}` → `PairingView` (answers `awaiting_confirmation` on the controller, `confirming_join` on the iPhone) |
 | DELETE | `/v1/circle/members/{machine}` | remove a member (controller only) |
 | PATCH | `/v1/circle/members/{machine}` | `{name}` rename a member (controller only) |
 | POST | `/v1/circle/leave` | leave: ask the controller to remove this machine, forget the circle, restart with a new machine key → `{ok, controller_told, new_identity}` |

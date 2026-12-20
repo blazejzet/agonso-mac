@@ -277,6 +277,11 @@ async fn pair_confirm(
 ) -> ApiResult<PairingView> {
     if body.accept {
         let view = d.pairing(&job)?;
+        if let PairingState::ConfirmingJoin { .. } = &view.state {
+            // Only the iPhone's embedded daemon waits here, and its app is
+            // the one that just asked its user.
+            return Ok(Json(d.pair_confirm(&job, true).await?));
+        }
         let PairingState::AwaitingConfirmation { request } = &view.state else {
             return Err(anyhow::anyhow!("nothing to confirm").into());
         };
