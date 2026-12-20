@@ -171,9 +171,9 @@ struct PublishedPlans: Decodable, Sendable, Hashable {
 
     /// Allowances as shown when the Worker cannot be reached (its defaults).
     static let fallback = PublishedPlans(plans: [
-        Plan(id: "free", name: "Free", limitBytes: 10_000_000_000),
-        Plan(id: "tier1", name: "Tier 1", limitBytes: 100_000_000_000),
-        Plan(id: "tier3", name: "Tier 3", limitBytes: 1_000_000_000_000),
+        Plan(id: "free", name: "Free", limitBytes: 2_000_000_000),
+        Plan(id: "tier1", name: "Tier 1", limitBytes: 50_000_000_000),
+        Plan(id: "tier3", name: "Tier 3", limitBytes: 200_000_000_000),
     ])
 }
 

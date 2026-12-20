@@ -45,7 +45,7 @@ dependencies = [
 
 [[package]]
 name = "agonso-cli"
-version = "0.6.23"
+version = "0.6.24"
 dependencies = [
  "agonso-core",
  "anyhow",
@@ -63,7 +63,7 @@ dependencies = [
 
 [[package]]
 name = "agonso-core"
-version = "0.6.23"
+version = "0.6.24"
 dependencies = [
  "aes-gcm",
  "anyhow",
