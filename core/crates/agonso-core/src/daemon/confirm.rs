@@ -245,21 +245,22 @@ async fn ask(_what: &str, _detail: &str) -> Result<bool> {
 ///
 /// The patch is applied to a copy of the configuration and the two are
 /// compared, so it does not matter how a setting was spelled or through which
-/// field of the patch it came. A patch that can't be applied changes nothing
-/// (it is refused when applied).
+/// field of the patch it came. A patch that can't be applied is an error: it
+/// must be refused, not mistaken for one that needs no question.
 pub fn loosened(
     patch: &crate::control::types::ConfigPatch,
     current: Option<&crate::config::Config>,
-) -> Vec<String> {
+) -> Result<Vec<String>> {
     let before = current.cloned().unwrap_or_default();
     let mut after = before.clone();
-    if super::apply_patch(&mut after, patch).is_err() {
-        return Vec::new();
-    }
-    loosened_between(&before, &after)
+    super::apply_patch(&mut after, patch)?;
+    Ok(loosened_between(&before, &after))
 }
 
-fn loosened_between(before: &crate::config::Config, after: &crate::config::Config) -> Vec<String> {
+pub(super) fn loosened_between(
+    before: &crate::config::Config,
+    after: &crate::config::Config,
+) -> Vec<String> {
     let mut changes: Vec<String> = Vec::new();
     // Switches that open this machine to others when turned on.
     for (was, is, what) in [
@@ -407,7 +408,11 @@ mod tests {
             serde_json::json!({ "other": { "allow-remote-agents": true } }),
             serde_json::json!({ "other": { "allow-remote_agents": true } }),
         ] {
-            assert_eq!(loosened(&patch(p.clone()), Some(&current)).len(), 1, "{p}");
+            assert_eq!(
+                loosened(&patch(p.clone()), Some(&current)).unwrap().len(),
+                1,
+                "{p}"
+            );
         }
         // Fields of the patch itself, not only `other`.
         for p in [
@@ -418,7 +423,27 @@ mod tests {
             serde_json::json!({ "other": { "container_image": "evil/image" } }),
             serde_json::json!({ "other": { "workshop-git_remote": "git@example.com:x.git" } }),
         ] {
-            assert_eq!(loosened(&patch(p.clone()), Some(&current)).len(), 1, "{p}");
+            assert_eq!(
+                loosened(&patch(p.clone()), Some(&current)).unwrap().len(),
+                1,
+                "{p}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_patch_that_cannot_be_applied_is_refused_not_waved_through() {
+        let current = Config {
+            allow_remote_agents: false,
+            ..Config::default()
+        };
+        for p in [
+            serde_json::json!({ "allow_remote_agents": true, "other": { "no_such": 1 } }),
+            serde_json::json!({ "allow_remote_agents": true, "update_channel": "a b" }),
+            serde_json::json!({ "allow_remote_agents": true, "rendezvous_url": "http://x.example" }),
+            serde_json::json!({ "allow_remote_agents": true, "other": { "confirm_on_screen": false } }),
+        ] {
+            assert!(loosened(&patch(p.clone()), Some(&current)).is_err(), "{p}");
         }
     }
 
@@ -436,7 +461,9 @@ mod tests {
             serde_json::json!({ "other": { "ssh_port": current.ssh_port } }),
         ] {
             assert!(
-                loosened(&patch(p.clone()), Some(&current)).is_empty(),
+                loosened(&patch(p.clone()), Some(&current))
+                    .unwrap()
+                    .is_empty(),
                 "{p}"
             );
         }
@@ -454,13 +481,18 @@ mod tests {
                 &patch(serde_json::json!({ "other": { "agent_work_via_board": true } })),
                 Some(&current)
             )
+            .unwrap()
             .is_empty()
         );
         for p in [
             serde_json::json!({ "other": { "board_agent": "claude-code" } }),
             serde_json::json!({ "other": { "board_agent_folder": "/" } }),
         ] {
-            assert_eq!(loosened(&patch(p.clone()), Some(&current)).len(), 1, "{p}");
+            assert_eq!(
+                loosened(&patch(p.clone()), Some(&current)).unwrap().len(),
+                1,
+                "{p}"
+            );
         }
         let fenced = Config {
             agent_work_via_board: true,
@@ -471,13 +503,18 @@ mod tests {
             serde_json::json!({ "other": { "board_ask_first": false } }),
             serde_json::json!({ "other": { "agent_work_via_board": false } }),
         ] {
-            assert_eq!(loosened(&patch(p.clone()), Some(&fenced)).len(), 1, "{p}");
+            assert_eq!(
+                loosened(&patch(p.clone()), Some(&fenced)).unwrap().len(),
+                1,
+                "{p}"
+            );
         }
         assert!(
             loosened(
                 &patch(serde_json::json!({ "other": { "board_agent": null } })),
                 Some(&fenced)
             )
+            .unwrap()
             .is_empty()
         );
     }

@@ -43,6 +43,14 @@ fn home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/"))
 }
 
+/// Whether a machine that isn't the controller may move `project` to `to`:
+/// it works on it (sees it, for writing), and `to` is itself or sees it too.
+fn may_move(project: &ProjectInfo, peer: &MachineId, to: &MachineId) -> bool {
+    project.visibility.allows(peer)
+        && !project.read_only
+        && (to == peer || project.visibility.allows(to))
+}
+
 impl Daemon {
     /// `POST /v1/projects/move`: move work from `machine` (default: here)
     /// to `to`, then mount the moved project here.
@@ -113,6 +121,51 @@ impl Daemon {
         })
     }
 
+    /// Whether `peer` may have work moved away from here. A move stops the
+    /// session and hands over its folder, git history and conversation, so
+    /// letting other machines start agents is not enough:
+    /// * a session: only who may drive it (`check_drives_session`);
+    /// * a folder: a project shared with `peer` for writing, going to `peer`
+    ///   itself or to a machine that sees the project too. The controller,
+    ///   which may run anything here, names any project folder.
+    pub(super) fn check_moves_work(
+        &self,
+        peer: &MachineId,
+        request: &HandoffRequest,
+    ) -> Result<()> {
+        if let Some(id) = &request.session {
+            self.check_drives_session(peer, id)?;
+        }
+        if self.circle_state().is_some_and(|s| s.controller == *peer) {
+            return Ok(());
+        }
+        let folder = match (&request.session, &request.path) {
+            (Some(id), _) => {
+                let info = self.sessions.info(id)?;
+                let project = self.projects.by_path(&canonical(Path::new(&info.cwd))?);
+                if project.is_none() && info.started_by == *peer {
+                    return Ok(()); // its own session, in a folder it chose
+                }
+                project
+            }
+            (None, Some(path)) => match self.projects.get(path) {
+                Some(project) => Some(project),
+                None => canonical(Path::new(path))
+                    .ok()
+                    .and_then(|path| self.projects.by_path(&path)),
+            },
+            (None, None) => bail!("say which session or folder to move"),
+        };
+        ensure!(
+            folder.is_some_and(|p| may_move(&p, peer, &request.to)),
+            "{} does not let {} move this work: it takes a folder shared with it for writing, or \
+             the circle's controller",
+            self.config().machine_name,
+            self.machine_name(peer)
+        );
+        Ok(())
+    }
+
     /// Source side: pack the project (stopping the session first) and send
     /// it to the target.
     pub(super) async fn handoff_out(&self, request: HandoffRequest) -> Result<HandoffResult> {
@@ -124,6 +177,10 @@ impl Daemon {
         ensure!(
             self.is_member(&request.to),
             "the target is not in the circle"
+        );
+        ensure!(
+            !self.isolation_between(&request.to),
+            "work can't be moved to or from an isolated machine"
         );
 
         // Which folder, which session.
@@ -153,6 +210,9 @@ impl Daemon {
             "move a project folder, not {}",
             root.display()
         );
+        // Moving hands the folder over: the same folders are off limits as
+        // for sharing (keys, settings, system folders, Agonso's own).
+        self.check_shareable(&root)?;
         let registered = self.projects.by_path(&root);
         let name = registered
             .as_ref()
@@ -635,5 +695,35 @@ impl Drop for ExpectedHandoff<'_> {
             .lock()
             .unwrap()
             .remove(&self.source);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_member_moves_only_what_it_works_on() {
+        let id = || iroh::SecretKey::generate().public();
+        let (peer, third) = (id(), id());
+        let project = |visibility, read_only| ProjectInfo {
+            name: "shop".into(),
+            path: "/code/shop".into(),
+            visibility,
+            read_only,
+            description: None,
+            origin: None,
+            moved_to: None,
+            auto: false,
+        };
+        let only = |ids: &[MachineId]| Visibility::Machines { ids: ids.to_vec() };
+
+        assert!(may_move(&project(only(&[peer]), false), &peer, &peer));
+        assert!(may_move(&project(Visibility::Circle, false), &peer, &third));
+        // Not shared with it, only for reading, or on to someone who can't see it.
+        assert!(!may_move(&project(only(&[third]), false), &peer, &peer));
+        assert!(!may_move(&project(only(&[]), false), &peer, &peer));
+        assert!(!may_move(&project(Visibility::Circle, true), &peer, &peer));
+        assert!(!may_move(&project(only(&[peer]), false), &peer, &third));
     }
 }

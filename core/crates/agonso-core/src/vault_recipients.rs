@@ -88,7 +88,6 @@ pub fn same_key(a: Option<&VaultKey>, b: &VaultKey) -> bool {
 }
 
 impl SignedVaultRecipients {
-
     /// `other` is valid for `circle` and newer than `current`.
     pub fn newer(
         current: Option<&SignedVaultRecipients>,
@@ -136,7 +135,11 @@ mod tests {
         assert!(!signed.allows(&phone.public(), &key(4)));
         assert!(!signed.allows(&controller.public(), &key(3)));
         assert!(SignedVaultRecipients::newer(None, &signed, &state));
-        assert!(!SignedVaultRecipients::newer(Some(&signed), &signed, &state));
+        assert!(!SignedVaultRecipients::newer(
+            Some(&signed),
+            &signed,
+            &state
+        ));
 
         // A member can't sign a list naming itself.
         let forged = SignedVaultRecipients::sign(&phone, recipients.clone()).unwrap();

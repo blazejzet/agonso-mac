@@ -40,7 +40,7 @@ extension APIClient {
     func services() async throws -> ServicesSnapshot { try await get("/v1/services") }
 
     func expose(_ request: ExposeRequest) async throws -> ServiceInfo {
-        try await post("/v1/services", body: request)
+        try await asking.post("/v1/services", body: request)
     }
 
     func unexpose(_ name: String) async throws {
@@ -114,7 +114,7 @@ extension APIClient {
     func desktop() async throws -> DesktopStatus { try await get("/v1/desktop") }
 
     func shareDesktop(allow: [String] = []) async throws -> DesktopStatus {
-        try await post("/v1/desktop/share", body: DesktopShareRequest(allow: allow))
+        try await asking.post("/v1/desktop/share", body: DesktopShareRequest(allow: allow))
     }
 
     func unshareDesktop() async throws -> DesktopStatus { try await delete("/v1/desktop/share") }

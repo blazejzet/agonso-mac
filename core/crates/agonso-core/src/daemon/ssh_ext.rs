@@ -236,10 +236,13 @@ impl Daemon {
             );
         }
         if self.config().auto_share_ssh != request.on {
-            self.patch_config(ConfigPatch {
+            // Asked about like the same change made in the settings.
+            let patch = ConfigPatch {
                 auto_share_ssh: Some(request.on),
                 ..Default::default()
-            })?;
+            };
+            self.patch_config_asking(patch, "Share SSH of this Mac?")
+                .await?;
         }
         if !request.on && self.services.get(SSH_SERVICE).is_some() {
             self.services.unexpose(SSH_SERVICE)?;

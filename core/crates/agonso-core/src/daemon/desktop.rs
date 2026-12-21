@@ -9,15 +9,38 @@ use std::time::Duration;
 
 use anyhow::{Result, bail, ensure};
 use tokio::net::TcpStream;
+use tracing::info;
 
 use super::Daemon;
 use crate::{
     control::types::{DesktopOpened, DesktopShareView, ExposeRequest, ForwardRequest},
-    services::forward::ForwardSpec,
+    services::{ServiceInfo, forward::ForwardSpec},
 };
 
 pub const SCREEN_SERVICE: &str = "screen";
-const VNC_PORT: u16 = 5900;
+pub(super) const VNC_PORT: u16 = 5900;
+const SCREEN_PROTOCOL: &str = "vnc";
+const SCREEN_DESCRIPTION: &str = "macOS Screen Sharing";
+
+/// The `screen` service Agonso made (automatically or with `desktop share`),
+/// not one the user exposed under that name by hand.
+fn made_by_agonso(service: &ServiceInfo) -> bool {
+    service.name == SCREEN_SERVICE
+        && service.port == VNC_PORT
+        && service.protocol == SCREEN_PROTOCOL
+        && service.description.as_deref() == Some(SCREEN_DESCRIPTION)
+}
+
+fn screen_request(allow: Vec<String>) -> ExposeRequest {
+    ExposeRequest {
+        name: SCREEN_SERVICE.into(),
+        port: VNC_PORT,
+        host: None,
+        protocol: Some(SCREEN_PROTOCOL.into()),
+        description: Some(SCREEN_DESCRIPTION.into()),
+        allow,
+    }
+}
 
 impl Daemon {
     async fn screen_sharing_enabled(&self) -> bool {
@@ -44,39 +67,55 @@ impl Daemon {
                 "Screen Sharing is off on this Mac. Turn it on in System Settings → General → Sharing → Screen Sharing."
             );
         }
-        self.share_screen_service(allow)?;
-        // Shared on purpose: keep it shared automatically from now on.
-        self.set_auto_share_screen(true)?;
+        let request = screen_request(allow);
+        if self.config().auto_share_screen {
+            // On already: only letting more machines in is a question.
+            self.confirm_exposing(&request).await?;
+        } else {
+            // Shared on purpose: keep it shared automatically from now on.
+            // Asked about like the same change made in the settings.
+            let patch = crate::control::types::ConfigPatch {
+                auto_share_screen: Some(true),
+                ..Default::default()
+            };
+            self.patch_config_asking(patch, "Share the screen of this Mac?")
+                .await?;
+        }
+        self.expose(request)?;
         Ok(self.desktop_status().await)
     }
 
-    pub(super) fn share_screen_service(&self, allow: Vec<String>) -> Result<()> {
-        self.expose(ExposeRequest {
-            name: SCREEN_SERVICE.into(),
-            port: VNC_PORT,
-            host: None,
-            protocol: Some("vnc".into()),
-            description: Some("macOS Screen Sharing".into()),
-            allow,
-        })?;
+    /// The automation loop's part: with `auto_share_screen` off, the screen
+    /// Agonso shared is withdrawn, however the setting was turned off.
+    pub(super) fn withdraw_screen(&self) {
+        if self
+            .services
+            .get(SCREEN_SERVICE)
+            .is_some_and(|s| made_by_agonso(&s))
+        {
+            match self.unexpose(SCREEN_SERVICE) {
+                Ok(_) => info!("stopped sharing this Mac's screen"),
+                Err(err) => tracing::warn!("could not stop sharing the screen: {err:#}"),
+            }
+        }
+    }
+
+    /// Share the screen with the whole circle (`auto_share_screen`).
+    pub(super) fn share_screen_service(&self) -> Result<()> {
+        self.expose(screen_request(Vec::new()))?;
         Ok(())
     }
 
     pub async fn desktop_unshare(&self) -> Result<DesktopShareView> {
-        self.unexpose(SCREEN_SERVICE)?;
         // Turned off on purpose: don't share it again automatically.
-        self.set_auto_share_screen(false)?;
-        Ok(self.desktop_status().await)
-    }
-
-    fn set_auto_share_screen(&self, on: bool) -> Result<()> {
-        if self.config().auto_share_screen != on {
+        if self.config().auto_share_screen {
             self.patch_config(crate::control::types::ConfigPatch {
-                auto_share_screen: Some(on),
+                auto_share_screen: Some(false),
                 ..Default::default()
             })?;
         }
-        Ok(())
+        self.unexpose(SCREEN_SERVICE)?;
+        Ok(self.desktop_status().await)
     }
 
     /// Forward a machine's screen and open it in Screen Sharing.app.

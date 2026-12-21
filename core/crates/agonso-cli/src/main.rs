@@ -2705,13 +2705,23 @@ enum VaultCommand {
 fn write_export(dir: &std::path::Path, export: &agonso_core::vault::Export) -> Result<()> {
     use base64::Engine;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-    ensure!(!dir.exists(), "{} exists already: give a new folder", dir.display());
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    ensure!(
+        !dir.exists(),
+        "{} exists already: give a new folder",
+        dir.display()
+    );
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
     for secret in &export.secrets {
         agonso_core::vault::check_name(&secret.name)?;
         let path = dir.join(&secret.name);
         if let Some(parent) = path.parent() {
-            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)?;
         }
         let bytes = base64::engine::general_purpose::STANDARD.decode(&secret.value_b64)?;
         let mut file = std::fs::OpenOptions::new()
@@ -2826,8 +2836,14 @@ async fn vault(
             }
         }
         Some(VaultCommand::Export { dir, wait }) => {
-            ensure!(!dir.exists(), "{} exists already: give a new folder", dir.display());
-            let mut state: VaultRequestState = client.post("/v1/vault/export", &serde_json::json!({})).await?;
+            ensure!(
+                !dir.exists(),
+                "{} exists already: give a new folder",
+                dir.display()
+            );
+            let mut state: VaultRequestState = client
+                .post("/v1/vault/export", &serde_json::json!({}))
+                .await?;
             eprintln!("Approve the export on your phone (Agonso → Approvals)…");
             let deadline = std::time::Instant::now() + Duration::from_secs(wait);
             while state.state == "waiting" && std::time::Instant::now() < deadline {

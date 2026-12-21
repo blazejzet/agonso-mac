@@ -377,10 +377,7 @@ mod tests {
             &[(phone.public_key(), Some("iPhone".into()))],
         )
         .unwrap();
-        assert_eq!(
-            open(&sealed, &phone).unwrap(),
-            b"a secret"
-        );
+        assert_eq!(open(&sealed, &phone).unwrap(), b"a secret");
         assert!(open(&sealed, &other).is_err());
         // The name is bound to the content.
         let mut renamed = sealed.clone();

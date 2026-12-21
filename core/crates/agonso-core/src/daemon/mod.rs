@@ -25,6 +25,7 @@ mod board_agent;
 mod board_ext;
 mod confirm;
 pub use confirm::loosened;
+pub use settings_ext::THIS_MAC;
 mod console_ext;
 mod context_ext;
 mod credentials_ext;
@@ -777,8 +778,7 @@ impl Daemon {
         // would do at a moment nobody expects.
         let new_identity = self.updater.enabled();
         if new_identity {
-            std::fs::remove_file(self.paths.secret_key())
-                .context("removing this machine's key")?;
+            std::fs::remove_file(self.paths.secret_key()).context("removing this machine's key")?;
             info!("left the circle; restarting with a new machine key");
             self.restart_after_reply();
         } else {
@@ -1343,7 +1343,10 @@ impl Daemon {
             }
             Request::HandoffStart(mut request) => {
                 request.requested_by = Some(peer);
-                let response = match self.check_remote_agents() {
+                let allowed = self
+                    .check_remote_agents()
+                    .and_then(|_| self.check_moves_work(&peer, &request));
+                let response = match allowed {
                     Ok(()) => match self.handoff_out(request).await {
                         Ok(result) => Response::HandoffDone(result),
                         Err(err) => Response::error(format!("{err:#}")),
@@ -1510,25 +1513,26 @@ impl Daemon {
         )
     }
 
-    /// Typing into, attaching to or stopping a session from another machine:
-    /// the machine that started it, the controller, the approvers named in
-    /// this machine's settings (`remote_approvers`) and phones may. Other
-    /// members can't drive sessions the user started here.
+    /// Typing into, attaching to, moving or stopping a session from another
+    /// machine: the machine that started it, the controller, the approvers
+    /// named in this machine's settings (`remote_approvers`) and the phones
+    /// the controller confirmed may. Other members can't drive sessions the
+    /// user started here.
+    ///
+    /// What a machine says it is (`device_kind`) counts for nothing here: any
+    /// member can say "mobile".
     fn check_drives_session(&self, peer: &MachineId, id: &str) -> Result<()> {
         let info = self.sessions.info(id)?;
-        let phone = self
-            .peers
-            .read()
-            .unwrap()
-            .get(peer)
-            .and_then(|p| p.status.as_ref())
-            .is_some_and(|s| s.device_kind == "mobile");
-        if info.started_by == *peer || phone || self.accepts_approvals_from(peer) {
+        if info.started_by == *peer
+            || self.is_confirmed_phone(peer)
+            || self.accepts_approvals_from(peer)
+        {
             return Ok(());
         }
         bail!(
             "this session was not started by {}: only the machine that started it, the circle's \
-             controller and the approvers {} names may type into it",
+             controller, phones confirmed on the controller's screen and the approvers {} names \
+             may type into it",
             self.machine_name(peer),
             self.config().machine_name
         )
@@ -1683,7 +1687,13 @@ impl Daemon {
         let digest = status.workshop_digest.clone();
         let peer_has_workshop = status.device_kind != "mobile";
         if let Some(isolation) = &status.isolation {
-            self.adopt_isolation(isolation);
+            let fenced = self.adopt_isolation(isolation);
+            if !fenced.is_empty() {
+                // On its own task: this one may be running over a connection
+                // that is about to be closed.
+                let me = self.clone();
+                tokio::spawn(async move { me.drop_fenced(&fenced).await });
+            }
         }
         if let Some(list) = &status.vault_recipients {
             self.adopt_vault_list(list);
@@ -1949,19 +1959,61 @@ impl Daemon {
         }
     }
 
-    pub fn expose(&self, request: ExposeRequest) -> Result<ServiceInfo> {
-        let visibility = if request.allow.is_empty()
-            || request.allow.iter().any(|a| a == "all" || a == "circle")
-        {
-            Visibility::Circle
-        } else {
-            let ids = request
-                .allow
-                .iter()
-                .map(|m| self.resolve_machine(m))
-                .collect::<Result<Vec<_>>>()?;
-            Visibility::Machines { ids }
+    fn wanted_visibility(&self, request: &ExposeRequest) -> Result<Visibility> {
+        if request.allow.is_empty() || request.allow.iter().any(|a| a == "all" || a == "circle") {
+            return Ok(Visibility::Circle);
+        }
+        let ids = request
+            .allow
+            .iter()
+            .map(|m| self.resolve_machine(m))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Visibility::Machines { ids })
+    }
+
+    /// Ask on screen before this Mac's logins (SSH, Screen Sharing) are shared
+    /// as a service, whichever name or request they are shared through:
+    /// turning them on in the settings asks as well. Letting in nobody new,
+    /// and every other service, needs no question.
+    pub async fn confirm_exposing(&self, request: &ExposeRequest) -> Result<()> {
+        let config = self.config();
+        let Some(what) = login_service(&config, request) else {
+            return Ok(());
         };
+        let wanted = self.wanted_visibility(request)?;
+        let shared_already = self.services.get(&request.name).is_some_and(|s| {
+            s.port == request.port
+                && crate::services::is_local_host(&s.host)
+                && covers(&s.visibility, &wanted)
+        });
+        // What the automation shares with the whole circle by itself.
+        let automatic = (request.name == crate::ssh::SSH_SERVICE
+            && request.port == config.ssh_port
+            && config.auto_share_ssh
+            || request.name == desktop::SCREEN_SERVICE
+                && request.port == desktop::VNC_PORT
+                && config.auto_share_screen)
+            && self.services.get(&request.name).is_none();
+        if shared_already || automatic {
+            return Ok(());
+        }
+        let with = match &wanted {
+            Visibility::Circle => "every machine of the circle".to_string(),
+            Visibility::Machines { ids } => ids
+                .iter()
+                .map(|id| self.machine_name(id))
+                .collect::<Vec<_>>()
+                .join(", "),
+        };
+        self.confirm_on_screen(
+            &format!("Share {what} of this Mac?"),
+            &format!("It becomes reachable from: {with}."),
+        )
+        .await
+    }
+
+    pub fn expose(&self, request: ExposeRequest) -> Result<ServiceInfo> {
+        let visibility = self.wanted_visibility(&request)?;
         let host = request.host.unwrap_or_else(|| "127.0.0.1".into());
         check_exposable(&self.config(), &host, request.port)?;
         self.services.expose(ServiceInfo {
@@ -2157,27 +2209,62 @@ impl Daemon {
 
     // ───────────────────────────── config ─────────────────────────────
 
-    pub fn patch_config(&self, mut patch: ConfigPatch) -> Result<Config> {
-        // Before the configuration is locked: resolving reads it.
+    /// Change settings on behalf of the daemon itself (or where the person
+    /// here was already asked about exactly this).
+    pub(super) fn patch_config(&self, patch: ConfigPatch) -> Result<Config> {
+        self.patch_config_confirmed(patch, None)
+    }
+
+    /// `PATCH /v1/config`: ask on screen about whatever `patch` loosens, then
+    /// apply it.
+    pub async fn patch_config_asking(&self, patch: ConfigPatch, what: &str) -> Result<Config> {
+        let patch = self.with_approver_ids(patch)?;
+        let changes = loosened(&patch, Some(&self.config()))?;
+        if !changes.is_empty() {
+            self.confirm_on_screen(what, &self.with_names(&changes.join("\n")))
+                .await?;
+        }
+        self.patch_config_confirmed(patch, Some(&changes))
+    }
+
+    /// `patch` with the machines in `remote_approvers` named by id, as they are
+    /// stored: what is asked about is then exactly what is applied.
+    pub(super) fn with_approver_ids(&self, mut patch: ConfigPatch) -> Result<ConfigPatch> {
         if let Some(approvers) = &patch.remote_approvers {
             patch.remote_approvers = Some(self.approver_ids(approvers)?);
         }
+        Ok(patch)
+    }
+
+    /// `text` with members' ids replaced by their names, for the person here.
+    pub(super) fn with_names(&self, text: &str) -> String {
+        self.member_ids().iter().fold(text.to_string(), |text, id| {
+            text.replace(&id.to_string(), &self.machine_name(id))
+        })
+    }
+
+    /// Apply `patch` as a whole or not at all: the new settings are worked out
+    /// on copies, saved, and only then put in force. With `confirmed` (what the
+    /// person here agreed to), a patch that by now loosens anything else is
+    /// refused: settings may have changed while the question was on screen.
+    pub(super) fn patch_config_confirmed(
+        &self,
+        patch: ConfigPatch,
+        confirmed: Option<&[String]>,
+    ) -> Result<Config> {
+        // Before the configuration is locked: resolving reads it.
+        let patch = self.with_approver_ids(patch)?;
         let renamed = patch.machine_name.as_ref().map(|n| n.trim().to_string());
         let vscode_auto_before = self.config().vscode_extension_auto;
         let updated = {
             let mut config = self.config.write().unwrap();
             // Re-read the file so we never persist environment overrides.
-            let mut stored =
+            let stored =
                 read_json::<Config>(&self.paths.config())?.unwrap_or_else(|| config.clone());
-            if let Some(name) = &renamed {
-                ensure!(!name.is_empty(), "machine name cannot be empty");
-                config.machine_name = name.clone();
-                stored.machine_name = name.clone();
-            }
-            apply_patch(&mut config, &patch)?;
-            apply_patch(&mut stored, &patch)?;
+            let (next, stored) = patched(&config, &stored, renamed.as_deref(), &patch, confirmed)?;
             stored.save(&self.paths)?;
-            config.clone()
+            *config = next.clone();
+            next
         };
         self.sessions.set_mcp(self.mcp_server());
         self.sessions
@@ -2448,9 +2535,66 @@ fn new_job_id() -> String {
 /// changed by hand in `config.json`: no program may turn the question off.
 const PROTECTED_SETTINGS: &[&str] = &["machine_name", "control_port", "confirm_on_screen"];
 
+/// Which way to log in to this machine `request` would share, if any.
+fn login_service(config: &Config, request: &ExposeRequest) -> Option<&'static str> {
+    let local = crate::services::is_local_host(request.host.as_deref().unwrap_or("127.0.0.1"));
+    // The keys of the machines that see a service called `ssh` are let in.
+    if request.name == crate::ssh::SSH_SERVICE
+        || local && (request.port == 22 || request.port == config.ssh_port)
+    {
+        Some("SSH (Remote Login)")
+    } else if local
+        && (request.name == desktop::SCREEN_SERVICE || request.port == desktop::VNC_PORT)
+    {
+        Some("the screen")
+    } else {
+        None
+    }
+}
+
+/// Whether everyone `wanted` lets in is let in by `now` already.
+fn covers(now: &Visibility, wanted: &Visibility) -> bool {
+    match (now, wanted) {
+        (Visibility::Circle, _) => true,
+        (Visibility::Machines { .. }, Visibility::Circle) => false,
+        (Visibility::Machines { ids: now }, Visibility::Machines { ids }) => {
+            ids.iter().all(|id| now.contains(id))
+        }
+    }
+}
+
 fn check_exposable(config: &Config, host: &str, port: u16) -> Result<()> {
     let own = [config.control_port, config.proxy_port, config.models_port];
     crate::services::check_exposable(&own, host, port)
+}
+
+/// The settings in force and the stored ones after `patch`, or why it can't be
+/// applied; `config` and `stored` themselves are not touched. Everything that
+/// loosens must be in `confirmed`, when given.
+fn patched(
+    config: &Config,
+    stored: &Config,
+    renamed: Option<&str>,
+    patch: &ConfigPatch,
+    confirmed: Option<&[String]>,
+) -> Result<(Config, Config)> {
+    let (mut next, mut next_stored) = (config.clone(), stored.clone());
+    if let Some(name) = renamed {
+        ensure!(!name.is_empty(), "machine name cannot be empty");
+        next.machine_name = name.to_string();
+        next_stored.machine_name = name.to_string();
+    }
+    apply_patch(&mut next, patch)?;
+    apply_patch(&mut next_stored, patch)?;
+    if let Some(confirmed) = confirmed {
+        ensure!(
+            confirm::loosened_between(config, &next)
+                .iter()
+                .all(|change| confirmed.contains(change)),
+            "the settings changed while this was being confirmed; nothing was changed, try again"
+        );
+    }
+    Ok((next, next_stored))
 }
 
 /// Apply `patch` to `config` (everything but the machine's name, which
@@ -2633,6 +2777,80 @@ mod settings_tests {
         assert!(check_exposable(&config, "::ffff:169.254.169.254", 80).is_err());
         let patch = serde_json::json!({"confirm_on_screen": false});
         assert!(merge_settings(&config, patch.as_object().unwrap()).is_err());
+    }
+
+    #[test]
+    fn logins_are_recognized_however_they_are_exposed() {
+        let config = Config {
+            ssh_port: 2222,
+            ..Config::default()
+        };
+        let request = |name: &str, host: Option<&str>, port| ExposeRequest {
+            name: name.into(),
+            port,
+            host: host.map(Into::into),
+            protocol: None,
+            description: None,
+            allow: Vec::new(),
+        };
+        for r in [
+            request("ssh", None, 9999),
+            request("web", None, 22),
+            request("web", Some("localhost"), 2222),
+            request("web", Some("[::1]"), 5900),
+            request("web", Some("::ffff:127.0.0.1"), 5900),
+            request("screen", None, 5901),
+        ] {
+            assert!(login_service(&config, &r).is_some(), "{r:?}");
+        }
+        for r in [
+            request("web", None, 3000),
+            request("nas", Some("192.168.1.20"), 22),
+        ] {
+            assert!(login_service(&config, &r).is_none(), "{r:?}");
+        }
+
+        let (a, b) = (
+            iroh::SecretKey::generate().public(),
+            iroh::SecretKey::generate().public(),
+        );
+        let only = |ids: &[MachineId]| Visibility::Machines { ids: ids.to_vec() };
+        assert!(covers(&Visibility::Circle, &only(&[a])));
+        assert!(covers(&only(&[a, b]), &only(&[a])));
+        assert!(!covers(&only(&[a]), &only(&[a, b])));
+        assert!(!covers(&only(&[a]), &Visibility::Circle));
+    }
+
+    #[test]
+    fn a_patch_applies_as_a_whole_and_only_as_confirmed() {
+        let config = Config {
+            allow_remote_agents: false,
+            auto_share_ssh: false,
+            ..Config::default()
+        };
+        let patch = |json| serde_json::from_value::<ConfigPatch>(json).unwrap();
+        let opening = patch(serde_json::json!({ "allow_remote_agents": true }));
+        let yes = loosened(&opening, Some(&config)).unwrap();
+        assert_eq!(yes.len(), 1);
+
+        // A later field that is refused takes the earlier ones with it.
+        let broken = patch(serde_json::json!({
+            "allow_remote_agents": true, "other": { "no_such_setting": 1 }
+        }));
+        assert!(patched(&config, &config, None, &broken, None).is_err());
+        assert!(patched(&config, &config, Some(""), &opening, None).is_err());
+
+        let (next, stored) = patched(&config, &config, None, &opening, Some(&yes)).unwrap();
+        assert!(next.allow_remote_agents && stored.allow_remote_agents);
+        // Not what was agreed to.
+        assert!(patched(&config, &config, None, &opening, Some(&[])).is_err());
+        let more = patch(serde_json::json!({
+            "allow_remote_agents": true, "auto_share_ssh": true
+        }));
+        assert!(patched(&config, &config, None, &more, Some(&yes)).is_err());
+        // Tightening needs no one.
+        let closing = patch(serde_json::json!({ "allow_remote_agents": false }));
+        assert!(patched(&next, &next, None, &closing, Some(&[])).is_ok());
     }
 
     #[test]

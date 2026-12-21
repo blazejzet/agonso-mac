@@ -63,15 +63,19 @@ impl Daemon {
         bail!("{isolated} is isolated: only notes on its board pass (agonso board)")
     }
 
-    /// Take `other` if it is the controller's and newer than ours.
-    pub(super) fn adopt_isolation(&self, other: &SignedIsolation) {
+    /// Take `other` if it is the controller's and newer than ours. Returns the
+    /// machines it fenced off from this one: the caller closes what is still
+    /// open to them ([`Self::drop_fenced`]).
+    #[must_use]
+    pub(super) fn adopt_isolation(&self, other: &SignedIsolation) -> Vec<MachineId> {
         let Some(state) = self.circle_state() else {
-            return;
+            return Vec::new();
         };
+        let before = self.fenced_off();
         {
             let mut current = self.isolation.write().unwrap();
             if !SignedIsolation::newer(current.as_ref(), other, &state) {
-                return;
+                return Vec::new();
             }
             *current = Some(other.clone());
         }
@@ -82,6 +86,45 @@ impl Daemon {
         if let Err(err) = write_json(&self.paths.isolation(), other) {
             warn!("could not store the isolation list: {err:#}");
         }
+        self.newly_fenced(&before)
+    }
+
+    /// The members only the board passes to and from.
+    fn fenced_off(&self) -> Vec<MachineId> {
+        self.member_ids()
+            .into_iter()
+            .filter(|id| self.isolation_between(id))
+            .collect()
+    }
+
+    fn newly_fenced(&self, before: &[MachineId]) -> Vec<MachineId> {
+        self.fenced_off()
+            .into_iter()
+            .filter(|id| !before.contains(id))
+            .collect()
+    }
+
+    /// End what is still open to machines that were just fenced off. Requests
+    /// are checked when they arrive, but a terminal, tunnel or file transfer
+    /// opened before would go on: closing the connections ends them all, in
+    /// both directions. What still passes (status, the board) dials again.
+    pub(super) async fn drop_fenced(&self, fenced: &[MachineId]) {
+        self.inbound.lock().unwrap().retain(|(peer, conn)| {
+            let close = fenced.contains(peer);
+            if close {
+                conn.close(0u32.into(), b"isolated");
+            }
+            !close
+        });
+        for peer in fenced {
+            self.node.forget(peer).await;
+            info!(
+                "closed the open connections with {}: only the board passes between us now",
+                self.machine_name(peer)
+            );
+        }
+        // Their SSH keys leave `authorized_keys` now, not at the next round.
+        self.sync_ssh().await;
     }
 
     fn isolated_names(&self) -> Vec<String> {
@@ -161,8 +204,12 @@ impl Daemon {
                 machines,
             },
         )?;
+        let before = self.fenced_off();
         *self.isolation.write().unwrap() = Some(signed.clone());
-        write_json(&self.paths.isolation(), &signed)?;
+        let stored = write_json(&self.paths.isolation(), &signed);
+        // In force already, stored or not.
+        self.drop_fenced(&self.newly_fenced(&before)).await;
+        stored?;
         info!(
             "{} {name}",
             if isolated { "isolated" } else { "let back in:" }

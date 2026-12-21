@@ -147,18 +147,30 @@ pub struct ServiceRegistry {
     reserved: Arc<RwLock<Vec<u16>>>,
 }
 
+fn bare_host(host: &str) -> &str {
+    host.trim().trim_start_matches('[').trim_end_matches(']')
+}
+
+/// Whether `host` is this machine (loopback, or "any address").
+pub fn is_local_host(host: &str) -> bool {
+    let host = bare_host(host);
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|a| a.to_canonical().is_loopback() || a.to_canonical().is_unspecified())
+}
+
 /// Agonso's own ports are not services: the control API gives full control of
 /// this machine, and the proxy and model gateway would let another machine
 /// act from here. Link-local addresses (cloud metadata) are refused too.
 /// An IPv4 address written as IPv6 (`::ffff:127.0.0.1`) is the IPv4 address.
 pub fn check_exposable(own: &[u16], host: &str, port: u16) -> Result<()> {
-    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    let local = is_local_host(host);
+    let host = bare_host(host);
     let address = host
         .parse::<std::net::IpAddr>()
         .ok()
         .map(|a| a.to_canonical());
-    let local = host.eq_ignore_ascii_case("localhost")
-        || address.is_some_and(|a| a.is_loopback() || a.is_unspecified());
     anyhow::ensure!(
         !(local && port != 0 && own.contains(&port)),
         "port {port} is Agonso's own and can't be shared as a service"

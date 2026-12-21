@@ -468,13 +468,14 @@ impl Daemon {
 
     /// Share the screen whenever macOS Screen Sharing is on (if enabled).
     async fn sync_screen(&self) {
-        if !self.config().auto_share_screen
-            || self.services.get(super::desktop::SCREEN_SERVICE).is_some()
-        {
+        if !self.config().auto_share_screen {
+            return self.withdraw_screen();
+        }
+        if self.services.get(super::desktop::SCREEN_SERVICE).is_some() {
             return;
         }
         if self.desktop_status().await.screen_sharing_enabled {
-            match self.share_screen_service(Vec::new()) {
+            match self.share_screen_service() {
                 Ok(()) => info!("sharing this Mac's screen with the circle (Screen Sharing is on)"),
                 Err(err) => debug!("could not share the screen: {err:#}"),
             }

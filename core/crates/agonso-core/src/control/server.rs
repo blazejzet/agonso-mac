@@ -355,6 +355,7 @@ async fn expose(
             }
         }
     }
+    d.confirm_exposing(&body).await?;
     Ok(Json(d.expose(body)?))
 }
 
@@ -1069,8 +1070,9 @@ async fn patch_config(
     State(d): State<AppState>,
     Json(body): Json<ConfigPatch>,
 ) -> ApiResult<crate::config::Config> {
-    confirm_settings(&d, &body, Some(&d.config()), "this Mac").await?;
-    Ok(Json(d.patch_config(body)?))
+    Ok(Json(
+        d.patch_config_asking(body, crate::daemon::THIS_MAC).await?,
+    ))
 }
 
 async fn machine_config(
@@ -1085,11 +1087,6 @@ async fn patch_machine_config(
     Path(machine): Path<String>,
     Json(body): Json<ConfigPatch>,
 ) -> ApiResult<crate::config::Config> {
-    if d.resolve_machine(&machine).ok() == Some(d.id()) {
-        confirm_settings(&d, &body, Some(&d.config()), "this Mac").await?;
-    } else {
-        confirm_settings(&d, &body, None, &format!("\"{machine}\"")).await?;
-    }
     Ok(Json(d.patch_machine_config(&machine, body).await?))
 }
 
@@ -1097,29 +1094,7 @@ async fn patch_circle_config(
     State(d): State<AppState>,
     Json(body): Json<ConfigPatch>,
 ) -> ApiResult<Vec<crate::control::types::MachineConfigResult>> {
-    confirm_settings(&d, &body, None, "every machine of the circle").await?;
     Ok(Json(d.patch_circle_config(body).await?))
-}
-
-/// Ask on screen when `patch` loosens who may run or approve things on
-/// `place`. `current` is that machine's configuration when it is this one:
-/// what is already allowed is not asked about again.
-async fn confirm_settings(
-    d: &AppState,
-    patch: &ConfigPatch,
-    current: Option<&crate::config::Config>,
-    place: &str,
-) -> Result<(), ApiError> {
-    let changes = crate::daemon::loosened(patch, current);
-    if changes.is_empty() {
-        return Ok(());
-    }
-    d.confirm_on_screen(
-        &format!("Change what is allowed on {place}?"),
-        &changes.join("\n"),
-    )
-    .await?;
-    Ok(())
 }
 
 async fn shutdown(State(d): State<AppState>) -> Json<serde_json::Value> {

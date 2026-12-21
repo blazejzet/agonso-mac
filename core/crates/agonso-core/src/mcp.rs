@@ -857,7 +857,10 @@ async fn call_tool(
                 .entries
                 .iter()
                 .find(|e| e.entry.path == path)
-                .filter(|e| !e.entry.trusted);
+                .filter(|e| match args.get("version").and_then(Value::as_u64) {
+                    Some(n) => !e.entry.versions.iter().any(|v| v.version == n && v.trusted),
+                    None => !e.entry.trusted,
+                });
             let text = String::from_utf8_lossy(&bytes);
             Ok(match unapproved {
                 Some(e) => format!(
@@ -903,14 +906,24 @@ async fn call_tool(
                 .find(|e| e.entry.path == path)
                 .ok_or_else(|| anyhow!("no workshop file {path}"))?;
             let file = match args.get("version").and_then(Value::as_u64) {
-                // A kept version is executable on disk only once trusted here.
+                // The approval is for a content: this copy must be that content.
                 Some(version) => {
+                    let kept = entry
+                        .entry
+                        .versions
+                        .iter()
+                        .find(|v| v.version == version)
+                        .ok_or_else(|| anyhow!("no version {version} of {path} is kept here"))?;
+                    if !kept.trusted {
+                        bail!("{path} v{version} has not been approved by the user");
+                    }
                     let file = workshop_version_file(client, &path, version).await?;
+                    if crate::util::sha256_hex(&std::fs::read(&file)?) != kept.hash {
+                        bail!("{path} v{version} was changed on disk after it was approved");
+                    }
                     let mode = std::fs::metadata(&file)?.permissions();
                     if !is_executable(&mode) {
-                        bail!(
-                            "{path} v{version} is not executable here (not approved, or not a script)"
-                        );
+                        bail!("{path} v{version} is not executable");
                     }
                     file
                 }

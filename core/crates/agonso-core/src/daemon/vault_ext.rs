@@ -47,8 +47,16 @@ const EXPORT_SINCE: (u64, u64, u64) = (0, 6, 23);
 
 /// `a.b.c` (anything after a `-` or `+` ignored), if it parses.
 fn version(v: &str) -> Option<(u64, u64, u64)> {
-    let mut parts = v.split(['-', '+']).next()?.split('.').map(|p| p.parse().ok());
-    Some((parts.next()??, parts.next()??, parts.next().flatten().unwrap_or(0)))
+    let mut parts = v
+        .split(['-', '+'])
+        .next()?
+        .split('.')
+        .map(|p| p.parse().ok());
+    Some((
+        parts.next()??,
+        parts.next()??,
+        parts.next().flatten().unwrap_or(0),
+    ))
 }
 
 enum Outcome {
@@ -232,6 +240,16 @@ impl Daemon {
             .filter(|l| l.verify(&state).is_ok())
     }
 
+    /// Whether the person at the controller's screen confirmed `id` as one of
+    /// the circle's phones: it is on the list the controller signed. A machine
+    /// calling itself a phone in its status is not enough.
+    pub(super) fn is_confirmed_phone(&self, id: &MachineId) -> bool {
+        self.is_member(id)
+            && self
+                .vault_list()
+                .is_some_and(|l| l.recipients.keys.contains_key(id))
+    }
+
     /// Take a newer list of phones from a peer's status.
     pub(super) fn adopt_vault_list(&self, other: &SignedVaultRecipients) {
         let Some(state) = self.circle_state() else {
@@ -356,11 +374,12 @@ impl Daemon {
             .is_some_and(|l| l.recipients.keys.contains_key(&peer));
         let answer = self
             .confirm_on_screen(
-                &format!("Let \"{name}\" open the vault's secrets?"),
+                &format!("Is \"{name}\" your phone?"),
                 &format!(
                     "\"{name}\" ({}) offers {} vault key ({}). Secrets stored from now on are \
-                     sealed to it as well, so whoever holds it can read them. Allow only if this \
-                     is your phone and you just turned on the vault there or set it up again.",
+                     sealed to it as well, so whoever holds it can read them, and it may type \
+                     into agent sessions on machines that accept them from others. Allow only if \
+                     this is your phone and you just added it or set it up again.",
                     if kind == "mobile" {
                         "a phone"
                     } else {
@@ -399,7 +418,9 @@ impl Daemon {
         }
         let status = self.usage_status();
         let Some(status) = status else {
-            bail!("the vault comes with a paid plan, and this circle's plan is not known yet: try again in a minute");
+            bail!(
+                "the vault comes with a paid plan, and this circle's plan is not known yet: try again in a minute"
+            );
         };
         let plan = &status.plan;
         let paid = !matches!(plan.id.as_str(), "" | "free")
@@ -781,7 +802,8 @@ impl Daemon {
             let mut value = pending.key.open(&sealed)?;
             if pending.info.is_export() {
                 // Checked here, so the caller gets a well-formed export or nothing.
-                let asked: Vec<String> = pending.info.bundle.iter().map(|s| s.name.clone()).collect();
+                let asked: Vec<String> =
+                    pending.info.bundle.iter().map(|s| s.name.clone()).collect();
                 value = serde_json::to_vec(&vault::Export::parse(&value, &asked)?)?;
             }
             info!("vault: {by} approved request {id}");

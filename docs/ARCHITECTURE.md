@@ -263,7 +263,8 @@ A plain folder (`~/Agonso/Workshop`) synced across the circle:
   of local or remote viewers can attach. Starting/attaching from another machine
   requires the owner to enable `allow_remote_agents`. Typing into, attaching
   to or stopping a session from another machine is for the machine that
-  started it, the controller, the machine's `remote_approvers` and phones, so
+  started it, the controller, the machine's `remote_approvers` and the phones
+  on the controller's signed list (a status saying "mobile" counts for nothing), so
   other members can't drive sessions the user started there. Command-line
   `args` for a remotely started agent are taken only from the controller (from
   others they could switch the agent's safeguards off).
@@ -660,4 +661,4 @@ what differs:
 | Scripts from other machines need approval | Exec bit withheld until the content hash is approved; MCP `workshop_run` refuses untrusted files |
 | The workshop carries no secrets | Secret scanner on scan, on receive, and on MCP writes |
 | Security is never paid | No feature flags on any of the above |
-| An isolated machine is reached only through notes | Controller-signed isolation list, enforced by every peer on every stream, both directions |
+| An isolated machine is reached only through notes | Controller-signed isolation list, enforced by every peer on every stream, both directions; connections open when a machine is isolated are closed |

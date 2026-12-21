@@ -246,6 +246,16 @@ pub struct VersionView {
     /// Absolute path of this version's copy (usable like the file itself).
     pub file: String,
     pub current: bool,
+    /// SHA-256 of this version's content.
+    #[serde(default)]
+    pub hash: String,
+    #[serde(default)]
+    pub exec: bool,
+    /// Whether this very content was written or approved here. The same
+    /// version number can stand for other content than the current file's
+    /// (two machines edited it at once).
+    #[serde(default)]
+    pub trusted: bool,
 }
 
 /// A file as presented to users.
@@ -275,6 +285,9 @@ pub struct BlockedView {
     pub reason: String,
 }
 
+/// Hashes of approved contents, by path.
+type Approved = BTreeMap<String, BTreeSet<String>>;
+
 #[derive(Clone)]
 pub struct Workshop {
     inner: Arc<Inner>,
@@ -288,7 +301,11 @@ struct Inner {
     key: SecretKey,
     scanner: Box<dyn SecretScanner>,
     state: Mutex<State>,
+    /// The content approved last, by path.
     approvals: Mutex<BTreeMap<String, String>>,
+    /// Every content ever approved, by path: what kept versions may run as.
+    approved_path: PathBuf,
+    approved: Mutex<Approved>,
     /// Trust files from circle members without asking (`workshop_auto_approve`).
     auto_approve: AtomicBool,
 }
@@ -306,6 +323,9 @@ impl Workshop {
             .with_context(|| format!("creating workshop {}", dir.display()))?;
         let state = read_json::<State>(&state_path)?.unwrap_or_default();
         let approvals = read_json::<BTreeMap<String, String>>(&approvals_path)?.unwrap_or_default();
+        let approved_path = approvals_path.with_file_name("approved_versions.json");
+        let approved = read_json::<Approved>(&approved_path)?;
+        let first_time = approved.is_none();
         let workshop = Self {
             inner: Arc::new(Inner {
                 dir,
@@ -316,11 +336,69 @@ impl Workshop {
                 scanner,
                 state: Mutex::new(state),
                 approvals: Mutex::new(approvals),
+                approved_path,
+                approved: Mutex::new(approved.unwrap_or_default()),
                 auto_approve: AtomicBool::new(false),
             }),
         };
+        if first_time {
+            workshop.adopt_earlier_approvals()?;
+        }
         workshop.keep_current_versions()?;
         Ok(workshop)
+    }
+
+    /// Before approvals were kept per content, a kept version was trusted if
+    /// it was executable on disk. Carry that over, except where approving the
+    /// current file also let another content with the same version number run:
+    /// nobody read that one, so it stops being executable.
+    fn adopt_earlier_approvals(&self) -> Result<()> {
+        let me = self.inner.key.public();
+        let state = self.inner.state.lock().unwrap();
+        let mut approved = self.inner.approved.lock().unwrap();
+        for (path, hash) in self.inner.approvals.lock().unwrap().iter() {
+            approved
+                .entry(path.clone())
+                .or_default()
+                .insert(hash.clone());
+        }
+        for (path, versions) in &state.manifest.versions {
+            let current = state.manifest.entries.get(path);
+            for (version, kept) in versions {
+                if !kept.exec || kept.author == me {
+                    continue;
+                }
+                let file = self.version_file(path, *version);
+                if !std::fs::metadata(&file).is_ok_and(|m| is_exec(&m)) {
+                    continue;
+                }
+                if current.is_some_and(|c| c.version == *version && c.hash != kept.hash)
+                    && !approved.get(path).is_some_and(|a| a.contains(&kept.hash))
+                {
+                    warn!("workshop: {path} v{version} was never approved; not executable now");
+                    set_exec(&file, false)?;
+                    continue;
+                }
+                approved
+                    .entry(path.clone())
+                    .or_default()
+                    .insert(kept.hash.clone());
+            }
+        }
+        write_json(&self.inner.approved_path, &*approved)
+    }
+
+    /// Remember that `hash` of `path` may run here, whatever version it is.
+    fn remember_approved(&self, path: &str, hash: &str) -> Result<()> {
+        let mut approved = self.inner.approved.lock().unwrap();
+        if approved
+            .entry(path.to_string())
+            .or_default()
+            .insert(hash.to_string())
+        {
+            write_json(&self.inner.approved_path, &*approved)?;
+        }
+        Ok(())
     }
 
     /// Files indexed before versions were kept: copy their current content
@@ -396,7 +474,13 @@ impl Workshop {
     fn trusted(&self, path: &str, entry: &FileEntry) -> bool {
         entry.author == self.inner.key.public()
             || self.auto_approve()
-            || self.inner.approvals.lock().unwrap().get(path) == Some(&entry.hash)
+            || self
+                .inner
+                .approved
+                .lock()
+                .unwrap()
+                .get(path)
+                .is_some_and(|hashes| hashes.contains(&entry.hash))
     }
 
     /// Absolute path of a kept version.
@@ -437,6 +521,10 @@ impl Workshop {
         let file = self.version_file(path, entry.version);
         write_atomic(&file, bytes)?;
         set_exec(&file, entry.exec && trusted)?;
+        if entry.exec && trusted {
+            // Also when trusted by auto-approve, which may be turned off later.
+            self.remember_approved(path, &entry.hash)?;
+        }
         state
             .manifest
             .versions
@@ -453,6 +541,9 @@ impl Workshop {
             for (version, entry) in versions {
                 if entry.exec {
                     let _ = set_exec(&self.version_file(path, *version), true);
+                    if let Err(err) = self.remember_approved(path, &entry.hash) {
+                        warn!("workshop: could not note the approval of {path}: {err:#}");
+                    }
                 }
             }
         }
@@ -738,6 +829,8 @@ impl Workshop {
             let mut approvals = self.inner.approvals.lock().unwrap();
             approvals.insert(path.to_string(), entry.hash.clone());
             write_json(&self.inner.approvals_path, &*approvals)?;
+            drop(approvals);
+            self.remember_approved(path, &entry.hash)?;
         }
         set_exec(&dest, entry.exec && trusted)?;
         if let Err(err) = self.store_version(&mut state, path, entry, bytes, trusted) {
@@ -816,16 +909,16 @@ impl Workshop {
     /// unseen.
     pub fn approve(&self, path: &str, reviewed: Option<&str>) -> Result<EntryView> {
         validate_path(path)?;
-        let entry = {
-            let state = self.inner.state.lock().unwrap();
-            state
-                .manifest
-                .entries
-                .get(path)
-                .filter(|e| !e.deleted)
-                .cloned()
-                .ok_or_else(|| anyhow!("no workshop file {path}"))?
-        };
+        // Held to the end: a sync must not replace the file between the check
+        // and the executable bit.
+        let state = self.inner.state.lock().unwrap();
+        let entry = state
+            .manifest
+            .entries
+            .get(path)
+            .filter(|e| !e.deleted)
+            .cloned()
+            .ok_or_else(|| anyhow!("no workshop file {path}"))?;
         if let Some(reviewed) = reviewed {
             ensure!(
                 reviewed.eq_ignore_ascii_case(&entry.hash),
@@ -841,13 +934,24 @@ impl Workshop {
             &self.inner.approvals_path,
             &*self.inner.approvals.lock().unwrap(),
         )?;
+        self.remember_approved(path, &entry.hash)?;
         if entry.exec {
-            set_exec(&self.inner.dir.join(path), true)?;
-            let kept = self.version_file(path, entry.version);
-            if kept.exists() {
-                set_exec(&kept, true)?;
+            let file = self.inner.dir.join(path);
+            ensure!(
+                sha256_hex(&std::fs::read(&file)?) == entry.hash,
+                "{path} was just changed on this machine; read it again before approving it"
+            );
+            set_exec(&file, true)?;
+        }
+        // The kept copies of this content, and no other: the copy with this
+        // version number may hold what another machine wrote.
+        for (version, kept) in state.manifest.versions.get(path).into_iter().flatten() {
+            let copy = self.version_file(path, *version);
+            if kept.exec && kept.hash == entry.hash && copy.exists() {
+                set_exec(&copy, true)?;
             }
         }
+        drop(state);
         self.list()
             .into_iter()
             .find(|v| v.path == path)
@@ -855,17 +959,14 @@ impl Workshop {
     }
 
     pub fn list(&self) -> Vec<EntryView> {
-        let me = self.inner.key.public();
-        let auto = self.auto_approve();
         let state = self.inner.state.lock().unwrap();
-        let approvals = self.inner.approvals.lock().unwrap();
         state
             .manifest
             .entries
             .iter()
             .filter(|(_, e)| !e.deleted)
             .map(|(path, e)| {
-                let trusted = e.author == me || auto || approvals.get(path) == Some(&e.hash);
+                let trusted = self.trusted(path, e);
                 let versions = state
                     .manifest
                     .versions
@@ -879,6 +980,9 @@ impl Workshop {
                                 updated: v.ts,
                                 file: self.version_file(path, *version).display().to_string(),
                                 current: *version == e.version && v.hash == e.hash,
+                                hash: v.hash.clone(),
+                                exec: v.exec,
+                                trusted: self.trusted(path, v),
                             })
                             .collect()
                     })
@@ -1202,6 +1306,91 @@ mod tests {
         pull(&b, &a, members);
         assert!(!b.dir().join("tools/run.sh").exists());
         assert!(b_v1.exists());
+    }
+
+    /// Two machines edit a file at once: both make a "v1" with their own
+    /// content. Approving one must not let the other run.
+    fn conflicting_v1() -> (tempfile::TempDir, SecretKey, Workshop, String, String) {
+        let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
+        // The higher id wins the conflict, so `low` is synced first.
+        let (mut low, mut high) = (SecretKey::generate(), SecretKey::generate());
+        if low.public().as_bytes() > high.public().as_bytes() {
+            std::mem::swap(&mut low, &mut high);
+        }
+        let first = open(dirs[0].path(), low.clone());
+        let second = open(dirs[1].path(), high.clone());
+        write(
+            &first,
+            "tools/run.sh",
+            "#!/bin/sh\necho not read by anyone\n",
+        );
+        write(&second, "tools/run.sh", "#!/bin/sh\necho read\n");
+        first.scan().unwrap();
+        second.scan().unwrap();
+        let key = SecretKey::generate();
+        let [_, _, dir] = dirs;
+        let c = open(dir.path(), key.clone());
+        pull(&c, &first, |_| true);
+        pull(&c, &second, |_| true);
+        let unread = first.list()[0].hash.clone();
+        let read = second.list()[0].hash.clone();
+        (dir, key, c, unread, read)
+    }
+
+    fn runs(ws: &Workshop, version: u64) -> bool {
+        is_exec(&std::fs::metadata(ws.version_file("tools/run.sh", version)).unwrap())
+    }
+
+    #[test]
+    fn an_approval_is_for_one_content_not_for_a_version_number() {
+        let (_dir, _key, c, unread, read) = conflicting_v1();
+        let view = c.list().remove(0);
+        assert_eq!((view.version, &view.hash), (1, &read));
+        assert_eq!(
+            view.versions[0].hash, unread,
+            "the first v1 is the kept one"
+        );
+
+        let view = c.approve("tools/run.sh", Some(&read)).unwrap();
+        assert!(view.trusted);
+        assert!(is_exec(
+            &std::fs::metadata(c.dir().join("tools/run.sh")).unwrap()
+        ));
+        assert!(!view.versions[0].trusted, "nobody approved that content");
+        assert!(!runs(&c, 1));
+    }
+
+    #[test]
+    fn earlier_approvals_carry_over_without_the_ones_nobody_gave() {
+        // As 0.6.25 left it: the kept copy became executable by its number.
+        let (dir, key, c, _unread, read) = conflicting_v1();
+        c.approve("tools/run.sh", Some(&read)).unwrap();
+        set_exec(&c.version_file("tools/run.sh", 1), true).unwrap();
+        drop(c);
+        std::fs::remove_file(dir.path().join("approved_versions.json")).unwrap();
+        let c = open(dir.path(), key);
+        assert!(!runs(&c, 1));
+        assert!(c.list()[0].trusted);
+
+        // An earlier version that was approved in its time stays approved.
+        let (a_dir, b_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let a = open(a_dir.path(), SecretKey::generate());
+        let b_key = SecretKey::generate();
+        let b = open(b_dir.path(), b_key.clone());
+        write(&a, "tools/run.sh", "#!/bin/sh\necho one\n");
+        a.scan().unwrap();
+        pull(&b, &a, |_| true);
+        b.approve("tools/run.sh", None).unwrap();
+        write(&a, "tools/run.sh", "#!/bin/sh\necho two, longer\n");
+        a.scan().unwrap();
+        pull(&b, &a, |_| true);
+        drop(b);
+        std::fs::remove_file(b_dir.path().join("approved_versions.json")).unwrap();
+        let b = open(b_dir.path(), b_key);
+        let view = b.list().remove(0);
+        assert!(view.needs_approval, "v2 still waits");
+        assert!(runs(&b, 1) && !runs(&b, 2));
+        assert!(view.versions[1].trusted && !view.versions[0].trusted);
     }
 
     #[test]

@@ -84,8 +84,8 @@ async fn handle(
         .to_ascii_uppercase();
     // Opened as a page of its own, not framed inside the other site's page
     // (where that site could trick clicks on it).
-    let top_level = header(&head, "sec-fetch-dest")
-        .is_none_or(|d| d.trim().eq_ignore_ascii_case("document"));
+    let top_level =
+        header(&head, "sec-fetch-dest").is_none_or(|d| d.trim().eq_ignore_ascii_case("document"));
     if crate::util::from_foreign_page(
         header(&head, "origin").as_deref(),
         header(&head, "sec-fetch-site").as_deref(),

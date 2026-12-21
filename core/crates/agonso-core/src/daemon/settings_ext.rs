@@ -13,6 +13,9 @@ use crate::{
     net::{Request, Response},
 };
 
+/// The question about this machine's own settings.
+pub const THIS_MAC: &str = "Change what is allowed on this Mac?";
+
 impl Daemon {
     /// Peer side: answer a settings request if `peer` is the controller.
     ///
@@ -33,26 +36,17 @@ impl Daemon {
                 "only the circle's controller can see or change this machine's settings",
             );
         }
-        if let Some(patch) = &patch {
-            let changes = super::loosened(patch, Some(&self.config()));
-            if !changes.is_empty()
-                && let Err(err) = self
-                    .confirm_on_screen(
-                        &format!(
-                            "{} (the circle's controller) wants to change what is allowed on this Mac",
-                            self.machine_name(&peer)
-                        ),
-                        &changes.join("\n"),
-                    )
-                    .await
-            {
-                return Response::error(format!("{err:#}"));
-            }
-        }
         let result = match patch {
             Some(patch) => {
-                info!("settings changed by the circle's controller");
-                self.patch_config(patch)
+                let what = format!(
+                    "{} (the circle's controller) wants to change what is allowed on this Mac",
+                    self.machine_name(&peer)
+                );
+                let result = self.patch_config_asking(patch, &what).await;
+                if result.is_ok() {
+                    info!("settings changed by the circle's controller");
+                }
+                result
             }
             None => Ok(self.config()),
         };
@@ -88,13 +82,22 @@ impl Daemon {
         self.remote_settings(id, Request::GetConfig).await
     }
 
-    /// `PATCH /v1/machines/{machine}/config`.
+    /// `PATCH /v1/machines/{machine}/config`. What the patch loosens is asked
+    /// about here first (and again on that machine's own screen).
     pub async fn patch_machine_config(&self, machine: &str, patch: ConfigPatch) -> Result<Config> {
         let id = self.resolve_machine(machine)?;
         if id == self.id() {
-            return self.patch_config(patch);
+            return self.patch_config_asking(patch, THIS_MAC).await;
         }
         self.ensure_controller()?;
+        let changes = super::loosened(&patch, None)?;
+        if !changes.is_empty() {
+            self.confirm_on_screen(
+                &format!("Change what is allowed on \"{machine}\"?"),
+                &changes.join("\n"),
+            )
+            .await?;
+        }
         self.remote_settings(id, Request::PatchConfig(Box::new(patch)))
             .await
     }
@@ -110,12 +113,35 @@ impl Daemon {
             patch.machine_name.is_none(),
             "machines can't all get the same name"
         );
+        // Against the defaults (the other machines' settings are not known
+        // here; they ask for themselves) and against this machine's own.
+        let mut asked = super::loosened(&patch, None)?;
+        let own = self.with_approver_ids(patch.clone());
+        let own_changes = match &own {
+            Ok(own) => super::loosened(own, Some(&self.config()))?,
+            Err(_) => Vec::new(), // reported as this machine's result below
+        };
+        for change in own_changes.iter().map(|c| self.with_names(c)) {
+            if !asked.contains(&change) {
+                asked.push(change);
+            }
+        }
+        if !asked.is_empty() {
+            self.confirm_on_screen(
+                "Change what is allowed on every machine of the circle?",
+                &asked.join("\n"),
+            )
+            .await?;
+        }
         let mut results = Vec::new();
         let mut ids = self.member_ids();
         ids.sort_by_key(|id| (*id != self.id(), self.machine_name(id)));
         for id in ids {
             let outcome = if id == self.id() {
-                self.patch_config(patch.clone())
+                match &own {
+                    Ok(own) => self.patch_config_confirmed(own.clone(), Some(&own_changes)),
+                    Err(err) => Err(anyhow::anyhow!("{err:#}")),
+                }
             } else {
                 self.remote_settings(id, Request::PatchConfig(Box::new(patch.clone())))
                     .await

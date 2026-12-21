@@ -411,6 +411,45 @@ wait_for 15 "answer reached the agent" sh -c "AGONSO_HOME='$LAPTOP' '$BIN' agent
 laptop agent stop "studio/$SID" >/dev/null
 ok "prompt + choices surfaced on laptop; answer delivered"
 
+step "permissions: studio (a plain member) can't drive or move laptop's own session"
+MINE="$LAPTOP/home/code/mine"
+mkdir -p "$MINE" && echo "laptop's own" > "$MINE/private.txt"
+STARTED=$(laptop --json agent start codex --cwd "$MINE" --detach)
+SID=$(echo "$STARTED" | python3 -c 'import json,sys; print(json.load(sys.stdin)["session"]["id"])')
+running() { laptop agents --json | python3 -c 'import json,sys; v=json.load(sys.stdin); sys.exit(0 if any(s["id"]==sys.argv[1] and s["status"]["state"]=="running" for m in v["machines"] for s in m["sessions"]) else 1)' "$SID"; }
+wait_for 15 "laptop's session runs" running
+studio agent send "laptop/$SID" "1" 2>"$WORK/refused.err" && fail "studio must not type into laptop's session"
+grep -q "was not started by" "$WORK/refused.err" || fail "unexpected refusal: $(cat "$WORK/refused.err")"
+api_studio() { python3 - "$STUDIO/control.json" "$@" <<'PY'
+import json, sys, urllib.request, urllib.error
+c = json.load(open(sys.argv[1]))
+r = urllib.request.Request(f"http://127.0.0.1:{c['port']}{sys.argv[3]}", method=sys.argv[2], data=sys.argv[4].encode(),
+    headers={"Authorization": f"Bearer {c['token']}", "Content-Type": "application/json"})
+try: print(urllib.request.urlopen(r, timeout=60).read().decode())
+except urllib.error.HTTPError as e: print("refused:", e.read().decode())
+PY
+}
+OUT=$(api_studio POST /v1/projects/move "{\"machine\":\"laptop\",\"session\":\"$SID\",\"to\":\"studio\"}")
+[[ "$OUT" == refused:*"was not started by"* ]] || fail "studio must not move laptop's session: $OUT"
+OUT=$(api_studio POST /v1/projects/move "{\"machine\":\"laptop\",\"path\":\"$MINE\",\"to\":\"studio\"}")
+[[ "$OUT" == refused:*"does not let"* ]] || fail "studio must not move a folder laptop doesn't share: $OUT"
+running || fail "the refused move must leave the session running"
+[[ -e "$STUDIO/home/code/mine" ]] && fail "nothing of laptop's folder may reach studio"
+ok "refused; the session runs on and the folder stayed"
+# A phone the controller confirmed (its vault key is on the signed list) may type.
+KEY=$(openssl ecparam -name prime256v1 -genkey -noout | openssl ec -pubout -outform DER 2>/dev/null | tail -c 65 | base64)
+api_studio POST /v1/vault/key "{\"public_key\":\"$KEY\"}" >/dev/null
+wait_for 20 "laptop confirms studio as a phone" studio agent send "laptop/$SID" "1"
+ok "once confirmed on the controller's screen, it may type"
+api_studio POST /v1/vault/key '{"public_key":null}' >/dev/null
+laptop agent stop "$SID" >/dev/null
+
+step "settings: a change that is refused changes nothing"
+OUT=$(api_studio PATCH /v1/config '{"workshop_auto_approve":true,"other":{"no_such_setting":1}}')
+[[ "$OUT" == refused:* ]] || fail "an unknown setting must be refused: $OUT"
+studio config --json 2>/dev/null | grep -q '"workshop_auto_approve": *true' && fail "the refused change took effect"
+ok "refused as a whole"
+
 step "approvals: laptop (controller) approves a script waiting on studio"
 printf '#!/bin/sh\necho remote approval works\n' > "$LAPTOP/Workshop/tools/remote.sh"
 chmod +x "$LAPTOP/Workshop/tools/remote.sh"

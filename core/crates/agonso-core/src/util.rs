@@ -358,9 +358,7 @@ fn is_local_origin(origin: &str) -> bool {
     } else {
         rest.split([':', '/']).next().unwrap_or("")
     };
-    host == "localhost"
-        || host == "127.0.0.1"
-        || host.ends_with(".localhost")
+    host == "localhost" || host == "127.0.0.1" || host.ends_with(".localhost")
 }
 
 #[cfg(test)]

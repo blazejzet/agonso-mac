@@ -156,6 +156,10 @@ On attach the server first sends the session's scrollback.
   `MoveView.result` has the target `path`, `project` name there, `files`,
   `bytes`, the new `session` and `resumed` (conversation resumed vs. started
   fresh); `mount` is set when the moved project was mounted on this machine.
+  Asked by another machine, the source checks that it may: a session only by
+  whoever may type into it, a folder only if it is a project shared with the
+  asker for writing (and with the target, unless that is the asker); the
+  controller may name any folder. Key and settings folders never move.
 - Sessions report `ports` (TCP ports their processes listen on). Forwards
   created for remote sessions' dev servers have `auto: true`; their services
   have provider `session` and names `port-<n>`; automatically exposed Docker
