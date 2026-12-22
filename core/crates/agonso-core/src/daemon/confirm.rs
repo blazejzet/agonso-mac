@@ -378,7 +378,14 @@ pub(super) fn loosened_between(
         ("board_agent_folder", "The board's agent works in"),
     ] {
         if was.get(key) != is.get(key) {
-            let new = is.get(key).cloned().unwrap_or_default();
+            let new = match (key, is.get(key).cloned().unwrap_or_default()) {
+                // Unset: the edition's relay.
+                ("relay_url", serde_json::Value::Null) => match crate::edition::DEFAULT_RELAY_URL {
+                    Some(url) => serde_json::Value::String(url.into()),
+                    None => continue, // no relay at all: nothing is opened
+                },
+                (_, new) => new,
+            };
             let new = crate::net::sanitize::clean_line(&new.to_string(), 300);
             changes.push(format!("• {what} {new}."));
         }

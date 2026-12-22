@@ -133,13 +133,19 @@ impl Daemon {
             )
             .await?;
         }
-        let mut results = Vec::new();
+        // This machine last: a new relay restarts it, which must not cut off
+        // the changes still on their way to the others. Results stay in the
+        // usual order (this machine first).
         let mut ids = self.member_ids();
-        ids.sort_by_key(|id| (*id != self.id(), self.machine_name(id)));
+        ids.sort_by_key(|id| (*id == self.id(), self.machine_name(id)));
+        let mut results = Vec::new();
         for id in ids {
             let outcome = if id == self.id() {
                 match &own {
-                    Ok(own) => self.patch_config_confirmed(own.clone(), Some(&own_changes)),
+                    Ok(own) => match self.check_relay_patch(own).await {
+                        Ok(()) => self.patch_config_confirmed(own.clone(), Some(&own_changes)),
+                        Err(err) => Err(err),
+                    },
                     Err(err) => Err(anyhow::anyhow!("{err:#}")),
                 }
             } else {
@@ -156,6 +162,7 @@ impl Daemon {
                 error,
             });
         }
+        results.sort_by_key(|r| !r.machine.is_self);
         Ok(results)
     }
 }

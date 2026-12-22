@@ -100,6 +100,11 @@ impl Output {
                 None => println!("Relay:     none (only direct connections right now)"),
             }
         }
+        if s.relay_restart_pending {
+            println!(
+                "           relay setting changed: Agonso restarts to switch once no agent session runs"
+            );
+        }
         if s.models_port != 0 {
             println!("Models:    http://127.0.0.1:{}/v1", s.models_port);
         }

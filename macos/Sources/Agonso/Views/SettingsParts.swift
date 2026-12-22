@@ -41,13 +41,13 @@ struct DiagnosticsSection: View {
     }
 }
 
-/// The controller picks whose settings Automation shows: this Mac, a member, or all Macs.
+/// The controller picks whose settings Automation and Relay show: this Mac, a member, or all Macs.
 struct SettingsTargetPicker: View {
     @Environment(AppModel.self) private var model
     let members: [Machine]
 
     var body: some View {
-        PanelSection("Automation settings of") {
+        PanelSection("Settings of") {
             PanelRow(showsDivider: false) {
                 VStack(alignment: .leading, spacing: DS.Space.xs) {
                     Picker("Settings of", selection: Binding(
@@ -70,9 +70,9 @@ struct SettingsTargetPicker: View {
 
     private var caption: String {
         switch model.settingsTarget {
-        case .thisMac: "As the circle's controller you can change the automation settings of every Mac."
+        case .thisMac: "As the circle's controller you can change the automation and relay settings of every Mac."
         case .machine: "Changes apply on that Mac right away; it doesn't have to confirm."
-        case .allMacs: "Each switch is set on every Mac of the circle. Shown: this Mac's current values."
+        case .allMacs: "Each change is made on every Mac of the circle. Shown: this Mac's current values."
         }
     }
 }

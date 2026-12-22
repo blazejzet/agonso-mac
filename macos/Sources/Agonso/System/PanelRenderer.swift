@@ -6,7 +6,7 @@ import SwiftUI
 /// panel for every tab, plus the full (unscrolled) content of each tab, into PNG files, using the
 /// running daemon's data. For checking the design without clicking through the menu bar.
 /// Only reads from the daemon. `--samples` adds fixture data for states a daemon rarely shows
-/// (relay usage over the limit, the VS Code extension prompt).
+/// (relay usage over the limit, the VS Code extension prompt, your own relay).
 @MainActor
 enum PanelRenderer {
     static func runAndExit(directory: String, dark: Bool, samples: Bool) -> Never {
@@ -92,6 +92,9 @@ extension AppModel {
         }
         if var config {
             config.vscodeExtensionAuto = .unset
+            // Your own relay.
+            config.relayUrl = "https://relay.example.com"
+            config.disableRelay = false
             setConfigForRendering(config)
         }
         vsCodePromptHandled = false

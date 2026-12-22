@@ -38,6 +38,7 @@ mod membership;
 mod models;
 mod projects_ext;
 mod push_ext;
+mod relay_ext;
 mod settings_ext;
 mod ssh_ext;
 mod updates_ext;
@@ -171,6 +172,11 @@ pub struct Daemon {
     updater: crate::updates::Updater,
     /// Set when the daemon stops in order to restart into a new version.
     restart_requested: AtomicBool,
+    /// The relays the endpoint was bound with (`Relays` as text): a setting
+    /// that differs from it takes a restart (see `updates_ext`).
+    relays_bound: String,
+    /// Wakes the update loop when the relay setting changed.
+    relay_changed: tokio::sync::Notify,
     /// Held for the daemon's lifetime (see [`lock_instance`]).
     _instance_lock: std::fs::File,
     /// VS Code's web server, when another machine asked for it.
@@ -238,6 +244,7 @@ impl Daemon {
             Relays::PublicN0 => Node::bind(key.clone(), false, None).await?,
             Relays::Custom(url) => Node::bind(key.clone(), false, Some(url)).await?,
         };
+        let relays_bound = format!("{:?}", config.relays());
         info!("machine {} ({})", config.machine_name, node.id());
 
         let circle = read_json::<CircleLog>(&paths.circle())?;
@@ -329,6 +336,8 @@ impl Daemon {
             gossip_wake: tokio::sync::Notify::new(),
             updater,
             restart_requested: AtomicBool::new(false),
+            relays_bound,
+            relay_changed: tokio::sync::Notify::new(),
             _instance_lock: instance_lock,
             code_server: tokio::sync::Mutex::new(None),
             ssh_info: Mutex::new(None),
@@ -350,6 +359,7 @@ impl Daemon {
         let mut tasks = JoinSet::new();
         tasks.spawn(self.clone().serve_peers());
         tasks.spawn(self.clone().update_loop());
+        tasks.spawn(self.clone().relay_restart_loop());
         tasks.spawn(crate::updates::app_watchdog::run(self.paths.daemon_log()));
         tasks.spawn(self.clone().gossip_loop());
         tasks.spawn(self.clone().workshop_loop());
@@ -695,6 +705,7 @@ impl Daemon {
                     .trim_end_matches('.')
                     .to_string()
             }),
+            relay_restart_pending: self.relay_restart_pending(),
             models_port: config.models_port,
             update: Some(self.update_view()),
             auto_forward_session_ports: config.auto_forward_session_ports,
@@ -2220,6 +2231,7 @@ impl Daemon {
     pub async fn patch_config_asking(&self, patch: ConfigPatch, what: &str) -> Result<Config> {
         let patch = self.with_approver_ids(patch)?;
         let changes = loosened(&patch, Some(&self.config()))?;
+        self.check_relay_patch(&patch).await?;
         if !changes.is_empty() {
             self.confirm_on_screen(what, &self.with_names(&changes.join("\n")))
                 .await?;
@@ -2255,7 +2267,8 @@ impl Daemon {
         // Before the configuration is locked: resolving reads it.
         let patch = self.with_approver_ids(patch)?;
         let renamed = patch.machine_name.as_ref().map(|n| n.trim().to_string());
-        let vscode_auto_before = self.config().vscode_extension_auto;
+        let before = self.config();
+        let vscode_auto_before = before.vscode_extension_auto;
         let updated = {
             let mut config = self.config.write().unwrap();
             // Re-read the file so we never persist environment overrides.
@@ -2283,6 +2296,7 @@ impl Daemon {
         self.sync_power();
         self.workshop
             .set_auto_approve(updated.workshop_auto_approve);
+        self.relay_setting_changed(&before, &updated);
         // Names live in the circle log, which only the controller writes:
         // rename ourselves directly, or ask the controller to do it.
         if let (Some(name), Some(state)) = (renamed, self.circle_state()) {
@@ -2628,6 +2642,9 @@ pub(super) fn apply_patch(config: &mut Config, patch: &ConfigPatch) -> Result<()
     if let Some(other) = &patch.other {
         *config = merge_settings(config, other)?;
     }
+    if let Some(relay) = &patch.relay {
+        crate::config::RelayChoice::parse(relay)?.apply(config);
+    }
     if let Some(on) = patch.auto_share_models {
         config.auto_share_models = on;
     }
@@ -2761,6 +2778,33 @@ fn distinct_name(state: &crate::circle::CircleState, id: &MachineId, wanted: &st
 #[cfg(test)]
 mod settings_tests {
     use super::*;
+
+    #[test]
+    fn relay_patch_is_applied_and_asked_about() {
+        let patch = |v: &str| ConfigPatch {
+            relay: Some(v.into()),
+            ..ConfigPatch::default()
+        };
+        let mut config = Config::default();
+        apply_patch(&mut config, &patch("relay.example.com")).unwrap();
+        assert_eq!(
+            config.relay_url.as_deref(),
+            Some("https://relay.example.com")
+        );
+        // Another relay carries this machine's connections: asked on screen.
+        let asked = loosened(&patch("relay.example.org"), Some(&config)).unwrap();
+        assert!(
+            asked
+                .iter()
+                .any(|c| c.contains("relayed by") && c.contains("relay.example.org"))
+        );
+        // A bad address changes nothing.
+        let before = config.clone();
+        assert!(apply_patch(&mut config, &patch("ftp://relay.example.com")).is_err());
+        assert_eq!(config.relay_url, before.relay_url);
+        apply_patch(&mut config, &patch("off")).unwrap();
+        assert!(config.disable_relay);
+    }
 
     #[test]
     fn own_ports_are_not_services() {

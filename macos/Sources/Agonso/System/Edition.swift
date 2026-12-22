@@ -20,4 +20,13 @@ enum Edition {
     static let rendezvousPlaceholder = "https://rendezvous.example.com"
     /// Footer of the pairing server setting.
     static let pairingFooter = "Pairing needs a rendezvous server you run yourself (see rendezvous/ in the repository)."
+    /// Name of the relay used when none is set; `nil`: there is none (direct connections only).
+    static let defaultRelayName: String? = nil
+    /// The public n0 relays can't be chosen in this edition.
+    static let publicN0Relays = false
+    /// How to run your own relay.
+    static let relayGuideURL = URL(string: "https://github.com/blazejzet/agonso-mac/blob/main/packaging/relay/README.md")!
+    /// Footer of the relay setting.
+    static let relayFooter = "Macs connect directly when they can. Without a relay of your own, Macs that "
+        + "can't reach each other directly stay apart."
 }

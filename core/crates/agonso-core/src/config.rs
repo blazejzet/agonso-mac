@@ -31,6 +31,84 @@ pub enum Relays<'a> {
     Custom(&'a str),
 }
 
+/// A relay setting as people give it (`agonso config set relay-url`, the
+/// app's Relay setting): see [`RelayChoice::parse`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RelayChoice {
+    /// The edition's relay (`relay_url` unset).
+    Default,
+    /// The public n0 relays.
+    PublicN0,
+    /// Direct connections only (`disable_relay`; `relay_url` is kept).
+    Off,
+    /// Your own `iroh-relay`, as a normalized `https://host[:port]` URL.
+    Own(String),
+}
+
+impl RelayChoice {
+    /// `default`, `n0`, `off` or the address of your own relay
+    /// (`relay.example.com` means `https://relay.example.com`).
+    pub fn parse(value: &str) -> Result<Self> {
+        let value = value.trim();
+        match value.to_ascii_lowercase().as_str() {
+            "" | "default" | "agonso" => return Ok(Self::Default),
+            "off" | "none" | "direct" => return Ok(Self::Off),
+            PUBLIC_RELAYS => {
+                anyhow::ensure!(
+                    edition::PUBLIC_N0_RELAYS,
+                    "the public n0 relays are not available in this edition"
+                );
+                return Ok(Self::PublicN0);
+            }
+            _ => {}
+        }
+        let text = if value.contains("://") {
+            value.to_string()
+        } else {
+            format!("https://{value}")
+        };
+        let url =
+            url::Url::parse(&text).with_context(|| format!("invalid relay address {value:?}"))?;
+        let host = url
+            .host_str()
+            .filter(|h| !h.is_empty())
+            .with_context(|| format!("the relay address {value:?} has no host name"))?;
+        let local = matches!(host, "localhost" | "127.0.0.1" | "[::1]");
+        match url.scheme() {
+            "https" => {}
+            // Tests run a relay on this machine without a certificate.
+            "http" if local => {}
+            other => anyhow::bail!("a relay address starts with https:// (not {other}://)"),
+        }
+        anyhow::ensure!(
+            matches!(url.path(), "" | "/") && url.query().is_none() && url.fragment().is_none(),
+            "give the relay as https://host (without a path): {value:?}"
+        );
+        let normalized = url.as_str().trim_end_matches('/').to_string();
+        edition::check_endpoint(&normalized)?;
+        Ok(Self::Own(normalized))
+    }
+
+    /// Put this choice into `config`.
+    pub fn apply(&self, config: &mut Config) {
+        match self {
+            Self::Default => {
+                config.relay_url = None;
+                config.disable_relay = false;
+            }
+            Self::PublicN0 => {
+                config.relay_url = Some(PUBLIC_RELAYS.into());
+                config.disable_relay = false;
+            }
+            Self::Off => config.disable_relay = true,
+            Self::Own(url) => {
+                config.relay_url = Some(url.clone());
+                config.disable_relay = false;
+            }
+        }
+    }
+}
+
 /// File-system layout of an Agonso home directory.
 #[derive(Debug, Clone)]
 pub struct Paths {
@@ -545,5 +623,46 @@ mod tests {
         // Configs written before 0.3.3 store `"relay_url": null`.
         let old: Config = serde_json::from_value(serde_json::json!({"relay_url": null})).unwrap();
         assert_eq!(old.relays(), default);
+    }
+
+    #[test]
+    fn relay_choices() {
+        let own = |v: &str| RelayChoice::parse(v).unwrap();
+        assert_eq!(own("default"), RelayChoice::Default);
+        assert_eq!(own(" OFF "), RelayChoice::Off);
+        assert_eq!(
+            own("relay.example.com"),
+            RelayChoice::Own("https://relay.example.com".into())
+        );
+        assert_eq!(
+            own("https://relay.example.com:8443/"),
+            RelayChoice::Own("https://relay.example.com:8443".into())
+        );
+        assert_eq!(
+            own("http://127.0.0.1:3340"),
+            RelayChoice::Own("http://127.0.0.1:3340".into())
+        );
+        for bad in [
+            "http://relay.example.com",
+            "ftp://relay.example.com",
+            "https://relay.example.com/some/path",
+            "https://",
+        ] {
+            assert!(RelayChoice::parse(bad).is_err(), "{bad} accepted");
+        }
+        assert_eq!(RelayChoice::parse("n0").is_ok(), edition::PUBLIC_N0_RELAYS);
+
+        // Off keeps the address, so turning the relay on again finds it.
+        let mut config = Config::default();
+        own("relay.example.com").apply(&mut config);
+        own("off").apply(&mut config);
+        assert_eq!(config.relays(), Relays::Off);
+        assert_eq!(
+            config.relay_url.as_deref(),
+            Some("https://relay.example.com")
+        );
+        own("default").apply(&mut config);
+        assert_eq!(config.relay_url, None);
+        assert!(!config.disable_relay);
     }
 }

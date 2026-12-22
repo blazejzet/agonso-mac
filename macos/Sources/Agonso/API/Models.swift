@@ -70,6 +70,8 @@ struct DaemonStatus: Codable, Sendable, Hashable {
     var allowRemoteAgents: Bool
     /// The iroh relay in use, if any.
     var relayUrl: String?
+    /// The relay setting changed: the daemon restarts to use it once no agent session runs.
+    var relayRestartPending = false
     /// Port of the OpenAI-compatible model gateway (0 = disabled; `nil` from older daemons).
     var modelsPort: UInt16?
     /// The updater's state (`nil` from older daemons, or if it does not decode; see `init(from:)`).
@@ -83,7 +85,7 @@ struct DaemonStatus: Codable, Sendable, Hashable {
     var integrateAgents: Bool?
 
     private enum CodingKeys: String, CodingKey {
-        case version, me, circle, rendezvousUrl, workshopDir, proxyPort, allowRemoteAgents, relayUrl, modelsPort, update
+        case version, me, circle, rendezvousUrl, workshopDir, proxyPort, allowRemoteAgents, relayUrl, relayRestartPending, modelsPort, update
         case autoForwardSessionPorts, autoExposeDocker, integrateAgents
     }
 }
@@ -101,6 +103,7 @@ extension DaemonStatus {
         proxyPort = try c.decode(UInt16.self, forKey: .proxyPort)
         allowRemoteAgents = try c.decode(Bool.self, forKey: .allowRemoteAgents)
         relayUrl = try c.decodeIfPresent(String.self, forKey: .relayUrl)
+        relayRestartPending = try c.decodeIfPresent(Bool.self, forKey: .relayRestartPending) ?? false
         modelsPort = try c.decodeIfPresent(UInt16.self, forKey: .modelsPort)
         update = try? c.decodeIfPresent(UpdateStatus.self, forKey: .update)
         autoForwardSessionPorts = try c.decodeIfPresent(Bool.self, forKey: .autoForwardSessionPorts) ?? false
@@ -561,6 +564,8 @@ struct DaemonConfig: Codable, Sendable, Hashable {
     var workshopDir: String?
     var containerImage: String?
     var disableRelay: Bool?
+    /// The relay setting: unset = the edition's relay, `n0` = the public n0 relays, else a URL.
+    var relayUrl: String?
     /// Install updates without asking (`nil` from older daemons).
     var autoUpdate: Bool?
     /// Update channel, e.g. `stable` (`nil` from older daemons).
@@ -693,6 +698,8 @@ struct ConfigPatch: Encodable, Sendable {
     var integrationsDisabled: [String]?
     /// Install the VS Code extension and keep it updated automatically (`false`: never automatically).
     var vscodeExtensionAuto: Bool?
+    /// The relay: `default`, `n0`, `off` or the address of your own iroh-relay (see `RelayMode`).
+    var relay: String?
 }
 
 /// Error payload of every failed request (`{"error": "..."}`).

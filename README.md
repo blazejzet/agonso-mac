@@ -61,8 +61,9 @@ use `~/Library/Application Support/Agonso` and the same local ports.
    Or set it in the app: Settings → Pairing server.
 2. **Relay (optional).** Without one, machines connect directly only (same
    network, or NAT hole punching). For Macs on different networks, deploy
-   [packaging/relay/](packaging/relay/README.md) and set `relay_url` in
-   `config.json` on every Mac.
+   [packaging/relay/](packaging/relay/README.md), then once the Macs are
+   paired run `agonso config set relay-url https://relay.example.com --all`
+   on the controller (or Settings → Relay in the app).
 3. **Pair.** On the Mac being added run `agonso pair` (shows e.g.
    `482193-amber-tiger-maple`); on your laptop run `agonso add 482193-amber-tiger-maple`.
 4. `agonso doctor` checks the rendezvous, the relay and the peers.
@@ -110,7 +111,7 @@ The keys that differ from the official edition:
 | Key | Default | Meaning |
 |---|---|---|
 | `rendezvous_url` | — | Your pairing rendezvous (needed only while pairing) |
-| `relay_url` | — | Your own `iroh-relay`; unset = direct connections only |
+| `relay_url` | — | Your own `iroh-relay`; unset = direct connections only (`agonso config set relay-url <url\|off> [--all]`) |
 | `disable_relay` | `false` | Direct connections only, also when `relay_url` is set |
 | `updates_enabled` | `false` | Check `update_url` for new versions |
 | `update_url` | — | Feed of your own signed builds |

@@ -65,6 +65,10 @@ pub struct StatusView {
     /// Home relay of this machine, if connected to one.
     #[serde(default)]
     pub relay_url: Option<String>,
+    /// The relay setting changed: Agonso restarts to use it once no agent
+    /// session runs (see `ConfigPatch::relay`).
+    #[serde(default)]
+    pub relay_restart_pending: bool,
     /// Port of the model gateway (0 = disabled).
     #[serde(default)]
     pub models_port: u16,
@@ -518,6 +522,12 @@ pub struct ConfigPatch {
     pub share_external_with_controller: Option<bool>,
     #[serde(default)]
     pub share_external_with_circle: Option<bool>,
+    /// The relay: `default`, `n0`, `off` or the address of your own
+    /// `iroh-relay` ([`crate::config::RelayChoice`]). Before a new address is
+    /// used, this machine checks that it answers from here; Agonso then
+    /// restarts by itself to switch, once no agent session runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<String>,
     /// Any other setting of `config.json` by its key (e.g. `ssh_port`,
     /// `agent_programs`); validated against the configuration's types. Some
     /// (ports, relay) take effect after a restart.

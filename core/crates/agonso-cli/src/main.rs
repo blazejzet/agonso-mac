@@ -588,7 +588,8 @@ enum ConfigCommand {
     /// Show the configuration (default).
     Show,
     /// Set a value: machine-name, allow-remote-agents, rendezvous-url, remote-approvers
-    /// (comma-separated), auto-update (on/off), update-channel (stable/beta),
+    /// (comma-separated), relay-url (default, n0, off or https://your-relay; checked from
+    /// each machine, which then restarts to use it), auto-update (on/off), update-channel (stable/beta),
     /// auto-forward-ports, auto-expose-docker, auto-mount, auto-share-screen, auto-share-ssh, ssh-client-config,
     /// auto-share-session-folders, auto-share-models, keep-awake, workshop-auto-approve, external-sessions,
     /// share-external-with-controller, share-external-with-circle, session-mcp (all on/off), or any
@@ -1243,7 +1244,13 @@ async fn run(cli: Cli) -> Result<()> {
                 }
                 ConfigCommand::Set { key, value } => {
                     let mut patch = ConfigPatch::default();
+                    let mut relay = None;
                     match key.as_str() {
+                        "relay-url" | "relay" => {
+                            // Checked here first, for a clear error before anything is sent.
+                            relay = Some(agonso_core::config::RelayChoice::parse(&value)?);
+                            patch.relay = Some(value);
+                        }
                         "machine-name" | "machine_name" | "name" => {
                             patch.machine_name = Some(value)
                         }
@@ -1331,10 +1338,20 @@ async fn run(cli: Cli) -> Result<()> {
                         out.value(&results, || {
                             results
                                 .iter()
-                                .map(|r| match &r.error {
-                                    None => format!("✓ {}", r.machine.name),
-                                    Some(err) => format!("✗ {}: {err}", r.machine.name),
+                                .map(|r| match (&r.error, &r.config, &relay) {
+                                    (Some(err), _, _) => format!("✗ {}: {err}", r.machine.name),
+                                    // Versions before relay-url ignore it.
+                                    (None, Some(config), Some(relay))
+                                        if !relay_applied(config, relay) =>
+                                    {
+                                        format!(
+                                            "✗ {}: not changed (its Agonso is too old for relay-url; update it first)",
+                                            r.machine.name
+                                        )
+                                    }
+                                    (None, _, _) => format!("✓ {}", r.machine.name),
                                 })
+                                .chain(relay.as_ref().map(|_| RELAY_RESTART_NOTE.to_string()))
                                 .collect::<Vec<_>>()
                                 .join("\n")
                         })?;
@@ -1343,15 +1360,40 @@ async fn run(cli: Cli) -> Result<()> {
                             .patch(&format!("/v1/machines/{}/config", urlencode(m)), &patch)
                             .await?;
                         println!("saved on {m}");
+                        if relay.is_some() {
+                            println!("{RELAY_RESTART_NOTE}");
+                        }
                     } else {
                         let _: Value = client.patch("/v1/config", &patch).await?;
                         println!("saved");
+                        if relay.is_some() {
+                            let status: Value = client.get("/v1/status").await?;
+                            if status["relay_restart_pending"].as_bool().unwrap_or(false) {
+                                println!("{RELAY_RESTART_NOTE}");
+                            } else {
+                                println!("This Mac already uses that relay.");
+                            }
+                        }
                     }
                 }
             }
         }
     }
     Ok(())
+}
+
+/// Printed after `config set relay-url`.
+const RELAY_RESTART_NOTE: &str = "Agonso restarts to switch relays as soon as no agent session \
+runs (`agonso status` shows the relay in use).";
+
+/// Whether a machine's settings now hold `relay` (an older daemon ignores it).
+fn relay_applied(
+    config: &agonso_core::config::Config,
+    relay: &agonso_core::config::RelayChoice,
+) -> bool {
+    let mut expected = config.clone();
+    relay.apply(&mut expected);
+    expected.relay_url == config.relay_url && expected.disable_relay == config.disable_relay
 }
 
 async fn pair_host(client: &ControlClient, out: &output::Output) -> Result<()> {

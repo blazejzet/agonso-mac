@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 /// The "Settings" tab, most used first: this Mac (name, remote agents), updates, agents on this
-/// Mac (with the VS Code extension), automation, screen, app, then advanced (rendezvous,
+/// Mac (with the VS Code extension), automation, relay, screen, app, then advanced (rendezvous,
 /// diagnostics, daemon). Quit is in the panel's footer.
 struct SettingsSection: View {
     @Environment(AppModel.self) private var model
@@ -23,6 +23,7 @@ struct SettingsSection: View {
             }
             if let target = model.targetConfig {
                 AutomationSection(config: target)
+                RelaySection(config: target)
             } else {
                 ProgressLine(text: "Loading that Mac's settings…").frame(maxWidth: .infinity)
             }

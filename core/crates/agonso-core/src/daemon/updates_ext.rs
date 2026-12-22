@@ -78,7 +78,18 @@ impl Daemon {
 
     /// Restart when a newer version is on disk and nothing would be interrupted.
     fn restart_if_idle(self: &Arc<Self>) -> bool {
-        if !self.updater.restart_pending() || self.sessions.running_count() > 0 {
+        if !self.updater.restart_pending() || !self.idle_for_restart() {
+            return false;
+        }
+        info!("restarting into the updated version");
+        self.restart_after_reply();
+        true
+    }
+
+    /// Nothing a restart would interrupt: no agent session runs and no
+    /// pairing is in progress.
+    pub(super) fn idle_for_restart(&self) -> bool {
+        if self.sessions.running_count() > 0 {
             return false;
         }
         // Only a pairing in progress holds the restart back; finished jobs
@@ -97,12 +108,7 @@ impl Daemon {
                 | crate::control::types::PairingState::ConfirmingJoin { .. } => true,
                 _ => false,
             });
-        if pairing {
-            return false;
-        }
-        info!("restarting into the updated version");
-        self.restart_after_reply();
-        true
+        !pairing
     }
 
     /// Request a restart a moment from now, so a pending HTTP reply still goes out.

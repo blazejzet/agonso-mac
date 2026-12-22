@@ -1004,24 +1004,53 @@ final class AppModel {
         }
     }
 
-    /// Change a setting on `settingsTarget`.
-    func updateSettings(_ patch: ConfigPatch, key: String) async {
+    /// Change a setting on `settingsTarget`. `applied` tells whether another Mac's answer holds
+    /// the change (an older Agonso there ignores settings it doesn't know).
+    func updateSettings(_ patch: ConfigPatch, key: String,
+                        applied: ((DaemonConfig) -> Bool)? = nil) async {
+        let tooOld = "not changed (its Agonso is too old for this; update it first)"
         switch settingsTarget {
         case .thisMac:
             await updateConfig(patch, key: key)
         case let .machine(id):
-            await perform(key) { self.remoteConfigs[id] = try await $0.patchMachineConfig(id, patch) }
+            await perform(key) { api in
+                let config = try await api.patchMachineConfig(id, patch)
+                self.remoteConfigs[id] = config
+                if applied?(config) == false { self.errorMessage = "That Mac: \(tooOld)" }
+            }
         case .allMacs:
             var failed: [String] = []
             await perform(key) { api in
                 for result in try await api.patchCircleConfig(patch) {
                     if let config = result.config {
                         if result.machine.isSelf { self.config = config } else { self.remoteConfigs[result.machine.id] = config }
+                        if applied?(config) == false { failed.append("\(result.machine.name): \(tooOld)") }
                     }
                     if let error = result.error { failed.append("\(result.machine.name): \(error)") }
                 }
             }
             if !failed.isEmpty { errorMessage = "Not changed on " + failed.joined(separator: "; ") }
+        }
+    }
+
+    /// Point `settingsTarget` at another relay. Each Mac checks that the relay answers there and
+    /// then restarts by itself to switch, once no agent session runs.
+    func setRelay(_ mode: RelayMode, url: String? = nil) async {
+        guard let value = mode.settingValue(url: url) else { return }
+        await updateSettings(ConfigPatch(relay: value), key: "relay") { mode.matches($0, url: value) }
+    }
+
+    /// Restart now to switch relays (stopping running sessions, which the UI confirms first).
+    func restartToSwitchRelays() async {
+        let force = (update?.runningSessions ?? 0) > 0
+        let previous = daemon.home.readControlInfo()
+        await perform("relay-restart") { api in
+            try await api.restartDaemon(force: force)
+            self.record(force ? "Restarting the daemon to switch relays (stopping running sessions)."
+                              : "Restarting the daemon to switch relays.")
+            self.client = nil
+            self.connection = .connecting
+            if let restarted = await self.daemon.waitForRestart(from: previous) { self.client = restarted }
         }
     }
 

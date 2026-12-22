@@ -23,16 +23,22 @@ home or in an office.
 
 ## Use it
 
-On every machine of the circle, add to `config.json`
-(`~/Library/Application Support/Agonso/config.json`):
+On the circle's controller, for every machine at once:
 
-```json
-"relay_url": "https://relay.example.com"
+```sh
+agonso config set relay-url https://relay.example.com --all
 ```
 
-then restart the daemon (`agonso stop && agonso status`; the menu bar app
-starts it again). `agonso doctor` shows the home relay in use. The
-`AGONSO_RELAY_URL` environment variable overrides the setting.
+or in the menu bar app: Settings → Settings of: All Macs → Relay → My own
+relay. Without `--all` (or with "This Mac") only this machine changes.
+
+Each machine first checks that the relay answers `/ping` from its own
+network and refuses the change otherwise, so a typo can't cut a machine off.
+It then restarts by itself to switch, as soon as no agent session runs there
+(`agonso status` says when a switch is waiting). `relay-url default` goes back
+to the edition's relay and `relay-url off` allows direct connections only.
+`agonso doctor` shows the home relay in use. The `AGONSO_RELAY_URL`
+environment variable overrides the setting.
 
 ## Only your machines
 
