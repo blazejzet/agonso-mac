@@ -6,10 +6,15 @@
 //!   services, models);
 //! * `Notification` runs `agonso activity --hook`, which notes only the kind
 //!   of notification (a permission prompt, a question) so the circle sees
-//!   that the session waits for the human.
+//!   that the session waits for the human;
+//! * `PermissionRequest` runs `agonso ask --hook` next to Claude Code's own
+//!   dialog, so a phone can answer (see [`crate::agents::questions`]);
+//! * `PostToolUse` and `Stop` run `agonso steer --hook` while a message from
+//!   the phone waits (else only a check for a file), so the agent reads it
+//!   between two steps (see [`crate::agents::steer`]).
 //!
 //! Agonso's entries are recognized by their commands (`… context --hook`,
-//! `… activity --hook`); hooks the user wrote are never changed. A backup of the file is kept the first
+//! `… activity --hook`, `… ask --hook`, `… steer --hook`); hooks the user wrote are never changed. A backup of the file is kept the first
 //! time it is changed.
 
 use std::path::{Path, PathBuf};
@@ -27,6 +32,8 @@ struct Hook {
     timeout: u64,
 }
 
+const STEER: &str = " steer --hook";
+
 /// Live circle context at the start of a session, and the kind of every
 /// notification (a permission prompt, a question) so the circle sees that
 /// the session waits for the human (see [`crate::agents::activity`]).
@@ -40,6 +47,22 @@ const HOOKS: &[Hook] = &[
         event: "Notification",
         mark: " activity --hook",
         timeout: 3,
+    },
+    Hook {
+        event: "PermissionRequest",
+        mark: " ask --hook",
+        // Runs next to Claude Code's own dialog; longer than the daemon waits.
+        timeout: 6 * 3600 + 60,
+    },
+    Hook {
+        event: "PostToolUse",
+        mark: STEER,
+        timeout: 5,
+    },
+    Hook {
+        event: "Stop",
+        mark: STEER,
+        timeout: 5,
     },
 ];
 
@@ -55,7 +78,14 @@ fn hook_command(server: &ServerCommand, hook: &Hook) -> String {
         .iter()
         .map(|(k, v)| format!("{k}={} ", shell_quote(v)))
         .collect();
-    format!("{env}{exe}{}", hook.mark)
+    let run = format!("{env}{exe}{}", hook.mark);
+    if hook.mark == STEER
+        && let Some(file) = crate::daemon::steer_ext::waiting_file(&server.env)
+    {
+        // Runs after every tool call: start nothing unless a message waits.
+        return format!("[ ! -e {} ] || {run}", shell_quote(&file.to_string_lossy()));
+    }
+    run
 }
 
 /// The session-start hook command for `server`.
@@ -258,6 +288,10 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(text.matches("context --hook").count(), 1);
         assert_eq!(text.matches("activity --hook").count(), 1);
+        assert_eq!(text.matches("steer --hook").count(), 2);
+        assert!(
+            text.contains("steer-waiting' ] || /opt") || text.contains("steer-waiting ] || /opt")
+        );
         assert!(text.contains("\"Notification\""));
         assert!(text.contains("echo mine") && text.contains("\"model\""));
         assert!(remove(home.path()).unwrap());

@@ -116,6 +116,24 @@ pub struct ExternalSession {
     /// Its last turn ended with an error.
     #[serde(default)]
     pub failed: bool,
+    /// What it asks, when a phone can answer it there (see [`super::questions`]).
+    #[serde(default)]
+    pub question: Option<super::questions::Question>,
+    /// A phone can write to it while it works (see [`super::steer`]).
+    #[serde(default)]
+    pub can_steer: bool,
+    /// What the phone wrote to it.
+    #[serde(default)]
+    pub messages: Vec<super::steer::SteerMessage>,
+}
+
+impl ExternalSession {
+    /// What only the phones that may answer and write to it get to see.
+    pub fn hide_from_others(&mut self) {
+        self.question = None;
+        self.can_steer = false;
+        self.messages.clear();
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -397,6 +415,9 @@ impl ExternalScanner {
                     since: facts.since,
                     waiting,
                     failed: facts.failed,
+                    question: None,
+                    can_steer: false,
+                    messages: Vec::new(),
                 };
                 found.insert(format!("{CLAUDE}:{}", session.id), session);
             }
@@ -449,6 +470,9 @@ impl ExternalScanner {
                 since: facts.since,
                 waiting: false,
                 failed: facts.failed,
+                question: None,
+                can_steer: false,
+                messages: Vec::new(),
             };
             found.insert(format!("{CODEX}:{}", session.id), session);
         }
@@ -466,6 +490,21 @@ impl ExternalScanner {
         sessions.truncate(MAX_SESSIONS);
         self.prune_cache();
         sessions
+    }
+
+    /// Whether Claude Code conversation `id` runs outside Agonso in an app
+    /// with a person at it: scripts (`claude -p`, the Agent SDK) have nobody
+    /// to ask and must not be kept waiting.
+    pub fn attended(&self, id: &str) -> bool {
+        let table = process_table();
+        let daemon = std::process::id();
+        self.claude_homes().iter().any(|home| {
+            live_claude(&home.dir, &table).iter().any(|p| {
+                p.session_id.as_deref() == Some(id)
+                    && !descends_from(p.pid, daemon, &table)
+                    && !p.entrypoint.as_deref().unwrap_or("").starts_with("sdk")
+            })
+        })
     }
 
     /// One session by agent and id, with the file it lives in.
@@ -715,6 +754,13 @@ fn read_ends(path: &Path, head: u64, tail: u64) -> Option<(Vec<String>, Vec<Stri
     first.pop(); // cut mid-line
     let last = read_tail(&mut file, len, tail)?;
     Some((first, last, true))
+}
+
+/// Complete lines from the last `tail` bytes of a file.
+pub(super) fn tail_lines(path: &Path, tail: u64) -> Option<Vec<String>> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    read_tail(&mut file, len, tail)
 }
 
 fn read_tail(file: &mut std::fs::File, len: u64, tail: u64) -> Option<Vec<String>> {

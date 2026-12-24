@@ -155,6 +155,7 @@ impl Daemon {
             title: format!("Agonso on {}", self.config().machine_name),
             body: "Push notifications work. You'll hear here when something waits for you.".into(),
             session: None,
+            external: None,
             ttl_secs: 600,
         };
         let client = Client::new(&self.push_url().unwrap_or_default())?;
@@ -429,6 +430,7 @@ impl Daemon {
                     title: format!("{agent} needs you"),
                     body: format!("Waiting for your answer in {place}."),
                     session: session.id.strip_prefix("agonso:").map(str::to_string),
+                    external: (!session.id.starts_with("agonso:")).then(|| session.id.clone()),
                     ttl_secs: 3600,
                 });
             }
@@ -445,6 +447,7 @@ impl Daemon {
                         self.machine_name(&approval.author)
                     ),
                     session: None,
+                    external: None,
                     ttl_secs: 24 * 3600,
                 });
             }
@@ -469,6 +472,7 @@ impl Daemon {
                 ),
                 body: format!("{what} waits for your yes."),
                 session: None,
+                external: None,
                 ttl_secs: 24 * 3600,
             });
         }
@@ -493,6 +497,7 @@ impl Daemon {
                     "Open Agonso to see which one and why, and to share it or say no.".into()
                 },
                 session: None,
+                external: None,
                 ttl_secs: request.expires_at.saturating_sub(now_secs()).max(60),
             });
         }

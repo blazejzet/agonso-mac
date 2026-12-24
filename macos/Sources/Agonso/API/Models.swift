@@ -598,6 +598,7 @@ struct DaemonConfig: Codable, Sendable, Hashable {
     var shareExternalWithController: Bool?
     /// Show them to every machine of the circle (`nil` from older daemons).
     var shareExternalWithCircle: Bool?
+    var phonesAnswerExternal: Bool?
     /// Share folders of sessions started from other Macs with them (`nil` from older daemons).
     var autoShareSessionFolders: Bool?
     /// Give agent sessions the Agonso MCP server (`nil` from older daemons).
@@ -689,6 +690,7 @@ struct ConfigPatch: Encodable, Sendable {
     var externalSessions: Bool?
     var shareExternalWithController: Bool?
     var shareExternalWithCircle: Bool?
+    var phonesAnswerExternal: Bool?
     var autoShareSessionFolders: Bool?
     var sessionMcp: Bool?
     /// Register Agonso in the agents installed on this Mac (prefer `POST /v1/integrations`,

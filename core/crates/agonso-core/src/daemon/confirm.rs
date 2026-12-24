@@ -300,6 +300,11 @@ pub(super) fn loosened_between(
             "Every machine of the circle may read agent sessions started outside Agonso.",
         ),
         (
+            before.phones_answer_external,
+            after.phones_answer_external,
+            "Your phones may read agent sessions started outside Agonso and answer what they ask.",
+        ),
+        (
             before.share_activity_with_circle,
             after.share_activity_with_circle,
             "Every machine of the circle sees what this Mac's agents are doing (no text).",

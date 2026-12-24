@@ -38,9 +38,11 @@ mod membership;
 mod models;
 mod projects_ext;
 mod push_ext;
+mod questions_ext;
 mod relay_ext;
 mod settings_ext;
 mod ssh_ext;
+pub(crate) mod steer_ext;
 mod updates_ext;
 mod usage_ext;
 mod vault_ext;
@@ -202,6 +204,10 @@ pub struct Daemon {
     push: push_ext::PushRuntime,
     /// Sealed secrets and requests for them (see `vault_ext`).
     vault: vault_ext::VaultRuntime,
+    /// Open questions of sessions outside Agonso (see `questions_ext`).
+    questions: questions_ext::QuestionsRuntime,
+    /// Messages for working sessions outside Agonso (see `steer_ext`).
+    steer: steer_ext::SteerRuntime,
 }
 
 /// What leaving the circle did (see [`Daemon::leave_circle`]).
@@ -351,6 +357,8 @@ impl Daemon {
             isolation: RwLock::new(isolation),
             push,
             vault,
+            questions: Default::default(),
+            steer: Default::default(),
         }))
     }
 
@@ -361,6 +369,8 @@ impl Daemon {
         tasks.spawn(self.clone().update_loop());
         tasks.spawn(self.clone().relay_restart_loop());
         tasks.spawn(crate::updates::app_watchdog::run(self.paths.daemon_log()));
+        // Left behind by an earlier run: messages are kept in memory.
+        self.steer_mark();
         tasks.spawn(self.clone().gossip_loop());
         tasks.spawn(self.clone().workshop_loop());
         tasks.spawn(self.clone().workshop_git_loop());
@@ -720,6 +730,7 @@ impl Daemon {
             external_sessions: config.external_sessions,
             share_external_with_controller: config.share_external_with_controller,
             share_external_with_circle: config.share_external_with_circle,
+            phones_answer_external: config.phones_answer_external,
             kept_awake: self.sleep_blocker.lock().unwrap().is_some(),
             auto_share_session_folders: config.auto_share_session_folders,
             session_mcp: config.session_mcp,
@@ -1391,7 +1402,7 @@ impl Daemon {
                 let response = match self.external_shared_with(&peer) {
                     Ok(()) => Response::External {
                         shared: true,
-                        sessions: self.external_local().await,
+                        sessions: self.external_for(&peer).await,
                     },
                     Err(_) => Response::External {
                         shared: false,
@@ -1402,10 +1413,15 @@ impl Daemon {
             }
             Request::ExternalTranscript { agent, id, limit } => {
                 let result = match self.external_shared_with(&peer) {
-                    Ok(()) => {
-                        self.external_transcript_local(agent, id, limit as usize)
-                            .await
-                    }
+                    Ok(()) => self
+                        .external_transcript_local(agent, id, limit as usize)
+                        .await
+                        .map(|mut t| {
+                            if !self.answers_external(&peer) {
+                                t.session.hide_from_others();
+                            }
+                            t
+                        }),
                     Err(err) => Err(err),
                 };
                 let response = match result {
@@ -1420,19 +1436,34 @@ impl Daemon {
                 fork,
                 cols,
                 rows,
+                prompt,
             } => {
                 let result = match self
                     .external_shared_with(&peer)
                     .and_then(|_| self.check_remote_agents())
                 {
                     Ok(()) => {
-                        self.external_resume_local(agent, id, fork, cols, rows, peer)
+                        self.external_resume_local(agent, id, fork, cols, rows, prompt, peer)
                             .await
                     }
                     Err(err) => Err(err),
                 };
                 let response = match result {
                     Ok(info) => Response::AgentStarted(info),
+                    Err(err) => Response::error(format!("{err:#}")),
+                };
+                write_frame(&mut send, &response).await?;
+            }
+            Request::QuestionAnswer { id, answer } => {
+                let response = match self.serve_question_answer(&peer, &id, answer) {
+                    Ok(()) => Response::Ok,
+                    Err(err) => Response::error(format!("{err:#}")),
+                };
+                write_frame(&mut send, &response).await?;
+            }
+            Request::Steer { id, text } => {
+                let response = match self.serve_steer(&peer, id, text).await {
+                    Ok(()) => Response::Ok,
                     Err(err) => Response::error(format!("{err:#}")),
                 };
                 write_frame(&mut send, &response).await?;
@@ -2659,6 +2690,9 @@ pub(super) fn apply_patch(config: &mut Config, patch: &ConfigPatch) -> Result<()
     }
     if let Some(on) = patch.share_external_with_controller {
         config.share_external_with_controller = on;
+    }
+    if let Some(on) = patch.phones_answer_external {
+        config.phones_answer_external = on;
     }
     if let Some(on) = patch.share_external_with_circle {
         config.share_external_with_circle = on;

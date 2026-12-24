@@ -19,9 +19,11 @@ pub mod attach;
 pub mod attention;
 pub mod conversation;
 pub mod external;
+pub mod questions;
 mod runtime;
 pub mod screen;
 mod session;
+pub mod steer;
 mod stewart;
 
 use serde::{Deserialize, Serialize};

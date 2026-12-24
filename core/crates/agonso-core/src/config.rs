@@ -157,6 +157,10 @@ impl Paths {
     pub fn secret_key(&self) -> PathBuf {
         self.home.join("machine.key")
     }
+    /// Exists while a message waits for a session outside Agonso.
+    pub fn steer_waiting(&self) -> PathBuf {
+        self.home.join("steer-waiting")
+    }
     pub fn circle(&self) -> PathBuf {
         self.home.join("circle.json")
     }
@@ -271,6 +275,9 @@ pub struct Config {
     pub share_external_with_controller: bool,
     /// The same for every machine of the circle.
     pub share_external_with_circle: bool,
+    /// The user's phones (confirmed on the controller's screen) read those sessions and answer what they ask (see
+    /// [`crate::agents::questions`]).
+    pub phones_answer_external: bool,
     /// Tell every machine of the circle what this Mac's agent sessions are
     /// doing: agent, project folder name, state and kind of work, never any
     /// text (see [`crate::agents::activity`]). Apps such as the TV show it.
@@ -401,6 +408,7 @@ impl Default for Config {
             external_sessions: true,
             share_external_with_controller: true,
             share_external_with_circle: false,
+            phones_answer_external: true,
             share_activity_with_circle: true,
             models_not_shared: Vec::new(),
             ssh_client_config: true,

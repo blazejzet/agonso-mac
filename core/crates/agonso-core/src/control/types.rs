@@ -102,6 +102,9 @@ pub struct StatusView {
     pub share_external_with_controller: bool,
     #[serde(default)]
     pub share_external_with_circle: bool,
+    /// Phones read those sessions and answer their questions.
+    #[serde(default)]
+    pub phones_answer_external: bool,
     /// Whether Agonso is keeping the Mac awake right now (`keep_awake`, on
     /// AC power, other machines in the circle).
     #[serde(default)]
@@ -444,6 +447,27 @@ pub struct ExternalResumeRequest {
     pub cols: Option<u16>,
     #[serde(default)]
     pub rows: Option<u16>,
+    /// The next message to the agent, typed for the user.
+    #[serde(default)]
+    pub prompt: Option<String>,
+}
+
+/// `POST /v1/steer`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SteerRequest {
+    pub machine: String,
+    /// Conversation id.
+    pub id: String,
+    pub text: String,
+}
+
+/// `POST /v1/questions/answer`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuestionAnswerRequest {
+    pub machine: String,
+    pub id: String,
+    #[serde(flatten)]
+    pub answer: crate::agents::questions::Answer,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -522,6 +546,7 @@ pub struct ConfigPatch {
     pub share_external_with_controller: Option<bool>,
     #[serde(default)]
     pub share_external_with_circle: Option<bool>,
+    pub phones_answer_external: Option<bool>,
     /// The relay: `default`, `n0`, `off` or the address of your own
     /// `iroh-relay` ([`crate::config::RelayChoice`]). Before a new address is
     /// used, this machine checks that it answers from here; Agonso then

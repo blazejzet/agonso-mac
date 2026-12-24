@@ -113,7 +113,18 @@ pub enum Request {
         fork: Option<bool>,
         cols: u16,
         rows: u16,
+        #[serde(default)]
+        prompt: Option<String>,
     },
+    /// Answer what one of those sessions asks (see
+    /// [`crate::agents::questions`]). → `Ok`
+    QuestionAnswer {
+        id: String,
+        answer: crate::agents::questions::Answer,
+    },
+    /// Write to one of those sessions while it works (see
+    /// [`crate::agents::steer`]). → `Ok`
+    Steer { id: String, text: String },
     /// Leave a note on your board, or answer one (`reply_to`). →
     /// [`Response::Note`] (see [`crate::board`])
     BoardPost { note: crate::board::NewNote },

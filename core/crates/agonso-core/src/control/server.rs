@@ -126,6 +126,10 @@ pub fn router(daemon: Arc<Daemon>) -> Router {
         .route("/v1/vault/export", post(vault_export))
         .route("/v1/vault/answer", post(vault_answer))
         .route("/v1/vault/key", post(vault_key))
+        .route("/v1/questions", post(question_ask))
+        .route("/v1/questions/answer", post(question_answer))
+        .route("/v1/steer", post(steer))
+        .route("/v1/steer/take", post(steer_take))
         .route("/v1/external/resume", post(external_resume))
         .route("/v1/external/{machine}/{id}", get(external_transcript))
         .route("/v1/agents/{machine}/{id}/input", post(agent_input))
@@ -881,6 +885,38 @@ async fn external_transcript(
         d.external_transcript(&machine, query.agent, &id, query.limit)
             .await?,
     ))
+}
+
+/// `agonso ask --hook`: open until someone answers (`null`: nothing to say).
+async fn question_ask(
+    State(d): State<AppState>,
+    Json(input): Json<serde_json::Value>,
+) -> ApiResult<Option<serde_json::Value>> {
+    Ok(Json(d.question_ask(input).await?))
+}
+
+async fn question_answer(
+    State(d): State<AppState>,
+    Json(body): Json<QuestionAnswerRequest>,
+) -> ApiResult<serde_json::Value> {
+    d.question_answer(&body.machine, &body.id, body.answer)
+        .await?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn steer(
+    State(d): State<AppState>,
+    Json(body): Json<SteerRequest>,
+) -> ApiResult<serde_json::Value> {
+    d.steer(&body.machine, &body.id, body.text).await?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn steer_take(
+    State(d): State<AppState>,
+    Json(input): Json<serde_json::Value>,
+) -> Json<Option<serde_json::Value>> {
+    Json(d.steer_take(&input))
 }
 
 async fn external_resume(

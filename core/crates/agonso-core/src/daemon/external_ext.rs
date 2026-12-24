@@ -4,7 +4,8 @@
 //!
 //! A machine shows its sessions to the circle's controller
 //! (`share_external_with_controller`, on by default) and, if allowed, to every
-//! member (`share_external_with_circle`, off by default). Continuing a session
+//! member (`share_external_with_circle`, off by default), and to the user's
+//! phones (`phones_answer_external`, see `questions_ext`). Continuing a session
 //! from another machine also needs `allow_remote_agents`.
 
 use std::time::Duration;
@@ -43,7 +44,8 @@ impl Daemon {
         ensure!(
             self.is_member(peer)
                 && ((is_controller && config.share_external_with_controller)
-                    || config.share_external_with_circle),
+                    || config.share_external_with_circle
+                    || self.answers_external(peer)),
             "{name} does not show its other agent sessions to you"
         );
         Ok(())
@@ -55,9 +57,24 @@ impl Daemon {
             return Vec::new();
         }
         let scanner = self.external.clone();
-        tokio::task::spawn_blocking(move || scanner.scan())
+        let mut sessions = tokio::task::spawn_blocking(move || scanner.scan())
             .await
-            .unwrap_or_default()
+            .unwrap_or_default();
+        self.attach_questions(&mut sessions);
+        self.attach_steer(&mut sessions);
+        sessions
+    }
+
+    /// The sessions as `peer` may see them: what they ask goes only to the
+    /// phones that may answer.
+    pub(super) async fn external_for(&self, peer: &MachineId) -> Vec<ExternalSession> {
+        let mut sessions = self.external_local().await;
+        if !self.answers_external(peer) {
+            sessions
+                .iter_mut()
+                .for_each(ExternalSession::hide_from_others);
+        }
+        sessions
     }
 
     pub(super) async fn external_transcript_local(
@@ -72,9 +89,15 @@ impl Daemon {
         );
         let scanner = self.external.clone();
         let wanted = id.clone();
-        tokio::task::spawn_blocking(move || scanner.transcript(agent.as_deref(), &wanted, limit))
-            .await?
-            .ok_or_else(|| anyhow!("no recent agent session '{id}' on this machine"))
+        let mut transcript = tokio::task::spawn_blocking(move || {
+            scanner.transcript(agent.as_deref(), &wanted, limit)
+        })
+        .await?
+        .ok_or_else(|| anyhow!("no recent agent session '{id}' on this machine"))?;
+        let session = std::slice::from_mut(&mut transcript.session);
+        self.attach_questions(session);
+        self.attach_steer(session);
+        Ok(transcript)
     }
 
     /// Remember the conversations of Agonso's own sessions, so they never
@@ -184,7 +207,13 @@ impl Daemon {
             .await?
             .into_result()?
         {
-            Response::Transcript(t) => Ok(*t),
+            Response::Transcript(mut t) => {
+                if let Some(q) = &mut t.session.question {
+                    crate::net::sanitize::sanitize_question(q);
+                }
+                crate::net::sanitize::sanitize_steer(&mut t.session.messages);
+                Ok(*t)
+            }
             other => bail!("unexpected response {other:?}"),
         }
     }
@@ -201,6 +230,7 @@ impl Daemon {
                 request.fork,
                 cols,
                 rows,
+                request.prompt,
                 self.id(),
             )
             .await?
@@ -215,6 +245,7 @@ impl Daemon {
                         fork: request.fork,
                         cols,
                         rows,
+                        prompt: request.prompt,
                     },
                 )
                 .await?
@@ -230,6 +261,7 @@ impl Daemon {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn external_resume_local(
         &self,
         agent: Option<String>,
@@ -237,6 +269,7 @@ impl Daemon {
         fork: Option<bool>,
         cols: u16,
         rows: u16,
+        prompt: Option<String>,
         started_by: MachineId,
     ) -> Result<SessionInfo> {
         ensure!(
@@ -250,7 +283,8 @@ impl Daemon {
                 .await?
                 .ok_or_else(|| anyhow!("no recent agent session '{id}' on this machine"))?;
         ensure!(
-            session.state != ExternalState::Working,
+            // One that waits for an answer is not in the middle of anything.
+            session.state != ExternalState::Working || session.waiting,
             "{} is still working on this in {}; continue it when the turn has finished, or stop it there first",
             session.agent_name,
             session.source_name
@@ -283,7 +317,7 @@ impl Daemon {
                 runtime: None,
                 cwd: Some(session.cwd.clone()),
                 args,
-                prompt: None,
+                prompt,
                 cols,
                 rows,
             },

@@ -94,6 +94,8 @@ pub struct WaitingItem {
     pub body: String,
     /// The session to open, for `session` items started by Agonso.
     pub session: Option<String>,
+    /// The session outside Agonso to open, as `<agent>:<conversation>`.
+    pub external: Option<String>,
     /// How long the push service may keep trying to deliver it.
     pub ttl_secs: u64,
 }
@@ -343,6 +345,9 @@ impl Client {
         if let Some(session) = &item.session {
             data["session"] = json!(session);
         }
+        if let Some(external) = &item.external {
+            data["external"] = json!(external);
+        }
         let body = json!({
             "idempotencyKey": idempotency,
             "to": phones.iter().map(|p| json!({ "userRef": p })).collect::<Vec<_>>(),
@@ -445,6 +450,7 @@ mod tests {
             title: "t".into(),
             body: "b".into(),
             session: None,
+            external: None,
             ttl_secs: 60,
         }
     }

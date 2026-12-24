@@ -168,6 +168,22 @@ enum Command {
         #[arg(long)]
         hook: bool,
     },
+    /// Let your phone answer what a Claude Code session outside Agonso asks:
+    /// Claude Code runs `agonso ask --hook` next to its own dialog (a hook
+    /// Agonso adds) and takes whichever answers first.
+    #[command(hide = true)]
+    Ask {
+        /// Read a PermissionRequest hook event from stdin.
+        #[arg(long)]
+        hook: bool,
+    },
+    /// For Claude Code's hooks: what the user's phone wrote to this session.
+    #[command(hide = true)]
+    Steer {
+        /// Read a PostToolUse or Stop hook event from stdin.
+        #[arg(long)]
+        hook: bool,
+    },
     /// Boards: every machine has one, with notes (tasks, questions,
     /// threads) that other machines and their agents leave there. The only
     /// way to reach an isolated machine.
@@ -706,6 +722,53 @@ async fn run(cli: Cli) -> Result<()> {
         return Ok(());
     }
 
+    if let Command::Steer { .. } = &cli.command {
+        use std::io::Read;
+        let mut input = Vec::new();
+        let _ = std::io::stdin()
+            .take(64 * 1024 * 1024)
+            .read_to_end(&mut input);
+        // What a tool returned may be large and is not needed.
+        if let Ok(value) = serde_json::from_slice::<Value>(&input)
+            && let Ok(client) = ControlClient::connect(&paths).await
+            && let Ok(Some(output)) = client
+                .post::<_, Option<Value>>(
+                    "/v1/steer/take",
+                    &serde_json::json!({
+                        "hook_event_name": value["hook_event_name"],
+                        "session_id": value["session_id"],
+                        "agent_id": value["agent_id"],
+                    }),
+                )
+                .await
+        {
+            println!("{output}");
+        }
+        return Ok(());
+    }
+
+    if let Command::Ask { .. } = &cli.command {
+        // Silence means "no opinion": Claude Code's own dialog decides.
+        // Sessions Agonso started are answered in their terminal.
+        if std::env::var_os("AGONSO_SESSION").is_some() {
+            return Ok(());
+        }
+        use std::io::Read;
+        let mut input = Vec::new();
+        let _ = std::io::stdin()
+            .take(8 * 1024 * 1024)
+            .read_to_end(&mut input);
+        if let Ok(value) = serde_json::from_slice::<Value>(&input)
+            && let Ok(client) = ControlClient::connect(&paths).await
+            && let Ok(Some(decision)) = client
+                .post::<_, Option<Value>>("/v1/questions", &value)
+                .await
+        {
+            println!("{decision}");
+        }
+        return Ok(());
+    }
+
     if let Command::Context { hook: true } = &cli.command {
         // Never slow down or break an agent's start: no daemon, no context.
         let text = tokio::time::timeout(Duration::from_secs(4), async {
@@ -736,6 +799,7 @@ async fn run(cli: Cli) -> Result<()> {
     let client = ensure_daemon(&paths).await?;
     let out = output::Output { json: cli.json };
     match cli.command {
+        Command::Ask { .. } | Command::Steer { .. } => unreachable!("handled above"),
         Command::Daemon | Command::Stop | Command::Autostart { .. } => unreachable!(),
         Command::Status => {
             let status: StatusView = client.get("/v1/status").await?;
@@ -1284,6 +1348,9 @@ async fn run(cli: Cli) -> Result<()> {
                         "share-external-with-controller" | "share_external_with_controller" => {
                             patch.share_external_with_controller = Some(parse_bool(&value)?)
                         }
+                        "phones-answer-external" | "phones_answer_external" => {
+                            patch.phones_answer_external = Some(parse_bool(&value)?)
+                        }
                         "share-external-with-circle" | "share_external_with_circle" => {
                             patch.share_external_with_circle = Some(parse_bool(&value)?)
                         }
@@ -1728,6 +1795,7 @@ async fn external(
                 },
                 cols: Some(cols),
                 rows: Some(rows),
+                prompt: None,
             };
             let started: StartedAgent = client.post("/v1/external/resume", &request).await?;
             let target = format!("{}/{}", started.machine.slug, started.session.id);

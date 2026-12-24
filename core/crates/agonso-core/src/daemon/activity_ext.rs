@@ -75,6 +75,8 @@ impl Daemon {
                 .unwrap_or_default();
             (Vec::new(), own_claude)
         };
+        let mut external = external;
+        self.attach_questions(&mut external);
         let now = now_secs();
         let mut sessions: Vec<SessionActivity> = own
             .iter()

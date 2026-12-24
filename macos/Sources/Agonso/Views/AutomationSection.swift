@@ -55,6 +55,12 @@ struct AutomationSection: View {
                 "The controller can see these sessions, read their conversations and continue them here.") {
                 ConfigPatch(shareExternalWithController: $0)
             }
+            add(config.phonesAnswerExternal, "phones-answer-external",
+                "Answer them from my iPhone",
+                "Phones you confirmed can read these sessions and answer Claude Code's questions and permission "
+                    + "prompts, right where they were asked. Whoever answers first, here or on the phone, decides.") {
+                ConfigPatch(phonesAnswerExternal: $0)
+            }
             add(config.shareExternalWithCircle, "share-external-circle",
                 "Show them to every Mac in the circle",
                 "Every member can see these sessions, read their conversations and continue them here.") {

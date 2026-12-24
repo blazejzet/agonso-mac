@@ -269,8 +269,38 @@ pub fn sanitize_external(sessions: &mut Vec<crate::agents::external::ExternalSes
         s.cwd = checked_path(&s.cwd).unwrap_or_default();
         s.title = clean_line(&s.title, MAX_TITLE);
         s.last_message = s.last_message.as_deref().map(|m| clean_text(m, MAX_PROMPT));
+        if let Some(question) = &mut s.question {
+            sanitize_question(question);
+        }
+        sanitize_steer(&mut s.messages);
         true
     });
+}
+
+/// What was written to a session on a peer.
+pub fn sanitize_steer(messages: &mut Vec<crate::agents::steer::SteerMessage>) {
+    messages.truncate(MAX_ITEMS);
+    for m in messages {
+        m.id = clean_line(&m.id, 64);
+        m.text = clean_text(&m.text, 8000);
+    }
+}
+
+/// What a session on a peer asks.
+pub fn sanitize_question(q: &mut crate::agents::questions::Question) {
+    q.id = clean_line(&q.id, 64);
+    q.tool = clean_line(&q.tool, MAX_NAME);
+    q.title = clean_line(&q.title, 1000);
+    q.detail = q.detail.as_deref().map(|d| clean_text(d, 8000));
+    q.items.truncate(8);
+    for item in &mut q.items {
+        item.question = clean_text(&item.question, MAX_PROMPT);
+        item.options.truncate(16);
+        for option in &mut item.options {
+            option.label = clean_line(&option.label, 400);
+            option.description = option.description.as_deref().map(|d| clean_text(d, 1000));
+        }
+    }
 }
 
 /// Also used for attention carried by other replies.
